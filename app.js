@@ -442,9 +442,14 @@ async function extractBlocks(rec) {
 
   const useful = blocks.filter(b => b.text.replace(/[^A-Za-zÀ-ÿ0-9]/g, '').length >= 3);
 
-  // reading order: bands split by spanning blocks, columns inside bands
+  // reading order: bands split by spanning blocks, columns inside bands.
+  // A block also "spans" when it straddles the page's horizontal center
+  // (titles, author lines, wide figures): columns never cross the center
+  // gutter, but such a block would x-overlap both columns and glue them
+  // into one, collapsing the page into top-to-bottom order.
   const pageW = vp.width;
-  for (const b of useful) b.span = (b.x1 - b.x0) > pageW * 0.6;
+  const cx = pageW / 2, cm = pageW * 0.05;
+  for (const b of useful) b.span = (b.x1 - b.x0) > pageW * 0.6 || (b.x0 < cx - cm && b.x1 > cx + cm);
   useful.sort((a, b) => a.top - b.top);
   const ordered = [];
   let band = [];
