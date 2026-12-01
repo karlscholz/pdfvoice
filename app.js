@@ -245,6 +245,9 @@ async function loadPdfData(data, name, key) {
     observer.observe(wrap);
     extractBlocks(rec); // async, fire & forget; builds click overlays when done
   }
+  $('pageTotal').textContent = '/ ' + pdf.numPages;
+  $('pageNo').disabled = false;
+  syncPageNo();
   setStatus('Click a paragraph to start reading.');
 
   const saved = docKey ? resumeAll()[docKey] : null;
@@ -333,8 +336,62 @@ function isNear(el) {
   const r = el.getBoundingClientRect();
   return r.bottom > -900 && r.top < innerHeight + 900;
 }
-$('zoomIn').onclick = () => setScale(state.scale * 1.15);
-$('zoomOut').onclick = () => setScale(state.scale / 1.15);
+function fitWidth() {
+  if (!state.pages.length) return;
+  setScale(Math.min(1.8, Math.max(0.7, (viewer.clientWidth - 90) / state.pages[0].vp1.width)));
+}
+// Ctrl+scroll / trackpad pinch (which arrives as a ctrl-wheel event) zooms the PDF,
+// anchored under the cursor. Intercepted globally: the browser's own page zoom can't
+// exempt the toolbar, so it must never fire.
+window.addEventListener('wheel', e => {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  if (!state.pages.length) return;
+  const vr = viewer.getBoundingClientRect();
+  const ax = Math.min(Math.max(e.clientX - vr.left, 0), vr.width);
+  const ay = Math.min(Math.max(e.clientY - vr.top, 0), vr.height);
+  const cx = viewer.scrollLeft + ax, cy = viewer.scrollTop + ay;
+  const old = state.scale;
+  setScale(old * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+  const k = state.scale / old;
+  viewer.scrollLeft = cx * k - ax;
+  viewer.scrollTop = cy * k - ay;
+}, { passive: false });
+document.addEventListener('keydown', e => {
+  if (!e.ctrlKey || !state.pages.length) return;
+  if (e.key === '+' || e.key === '=') { e.preventDefault(); setScale(state.scale * 1.15); }
+  else if (e.key === '-') { e.preventDefault(); setScale(state.scale / 1.15); }
+  else if (e.key === '0') { e.preventDefault(); fitWidth(); }
+});
+
+/* − / + resize the toolbar itself */
+function setUiScale(s) {
+  state.uiscale = Math.min(2, Math.max(0.7, Math.round(s * 20) / 20));
+  store.set('uiscale', state.uiscale);
+  $('topbar').style.zoom = state.uiscale;
+}
+$('uiPlus').onclick = () => setUiScale(state.uiscale + 0.1);
+$('uiMinus').onclick = () => setUiScale(state.uiscale - 0.1);
+setUiScale(store.get('uiscale', 1));
+
+/* page indicator */
+function syncPageNo() {
+  if (document.activeElement !== $('pageNo'))
+    $('pageNo').value = state.pages.length ? currentTopPage() + 1 : '';
+}
+$('pageNo').onkeydown = e => {
+  if (e.key === 'Enter') {
+    const n = Math.min(state.pages.length, Math.max(1, parseInt($('pageNo').value, 10) || 1));
+    if (state.pages[n - 1]) state.pages[n - 1].wrap.scrollIntoView({ block: 'start' });
+    $('pageNo').blur();
+  } else if (e.key === 'Escape') $('pageNo').blur();
+};
+$('pageNo').onblur = syncPageNo;
+let pageNoRaf = 0;
+viewer.addEventListener('scroll', () => {
+  if (pageNoRaf) return;
+  pageNoRaf = requestAnimationFrame(() => { pageNoRaf = 0; syncPageNo(); });
+}, { passive: true });
 
 /* ---------------- text extraction ---------------- */
 async function extractBlocks(rec) {
