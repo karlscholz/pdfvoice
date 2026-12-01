@@ -36,7 +36,6 @@ cp pdfvoice.desktop ~/.local/share/applications/
 ## Usage
 - **Click any paragraph** → reads from that sentence, keeps going (block → block → next page) until you pause or it hits the end
 - `Space` pause/resume · `←`/`→` sentence · `↑`/`↓` paragraph (handy to skip figure captions)
-- **Zoom** is the browser's own `Ctrl`+scroll / pinch / `Ctrl`+`+`/`-`/`0` — in extension mode the bars opt out and keep their size, and pages re-render sharp once the zoom settles. The **− / +** buttons resize the bars themselves
 - The **page box** in the top bar tracks where you are; type a number and `Enter` to jump
 - **Voice box**: type to search (e.g. "english", "sonia"); ✦ marks natural online voices
 - **Follow** keeps the spoken sentence on screen: the view stays put while the highlight is visible and only scrolls (centering it) when it would leave the screen — so you can glance at a figure and get pulled back when the text moves on. Turn Follow off to scroll freely; **⤓ Current** centers the spoken sentence anytime

@@ -367,35 +367,8 @@ function isNear(el) {
   const r = el.getBoundingClientRect();
   return r.bottom > -900 && r.top < innerHeight + 900;
 }
-/* zoom is the browser's own (Ctrl+scroll / pinch / Ctrl+±/0). Browser zoom can't
-   exempt an element, so the bars counter-scale by 1/zoom to keep their size —
-   the exact zoom factor is only exposed to extension pages; elsewhere they zoom along */
-let pageZoom = 1;
-function applyBarScale() {
-  $('topbar').style.zoom = state.uiscale / pageZoom;
-  $('statusbar').style.zoom = state.uiscale / pageZoom;
-}
-if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.getCurrent) {
-  chrome.tabs.getCurrent(tab => {
-    if (!tab) return; // app window / popup: not a tab, no zoom API
-    chrome.tabs.getZoom(tab.id, z => { if (z) { pageZoom = z; applyBarScale(); } });
-    chrome.tabs.onZoomChange.addListener(info => {
-      if (info.tabId !== tab.id || !info.newZoomFactor) return;
-      pageZoom = info.newZoomFactor;
-      applyBarScale();
-    });
-  });
-}
-
-/* − / + resize the bars themselves */
-function setUiScale(s) {
-  state.uiscale = Math.min(2, Math.max(0.7, Math.round(s * 20) / 20));
-  store.set('uiscale', state.uiscale);
-  applyBarScale();
-}
-$('uiPlus').onclick = () => setUiScale(state.uiscale + 0.1);
-$('uiMinus').onclick = () => setUiScale(state.uiscale - 0.1);
-setUiScale(store.get('uiscale', 1));
+$('zoomIn').onclick = () => setScale(state.scale * 1.15);
+$('zoomOut').onclick = () => setScale(state.scale / 1.15);
 
 /* page indicator */
 function syncPageNo() {
