@@ -11,7 +11,7 @@ const store = {
 
 const state = {
   pdf: null,
-  pages: [],          // {num, vp1:{width,height}, blocks, wrap, canvas, hlLayer, renderedScale, rendering}
+  pages: [],          // {num, vp1:{width,height}, blocks, wrap, canvas, hlLayer, renderedKey, rendering}
   scale: 1.3,
   reading: null,      // {page, block, sentence}
   playing: false,
@@ -239,7 +239,7 @@ async function loadPdfData(data, name, key) {
     num.className = 'pageNum'; num.textContent = n;
     wrap.append(canvas, textLayer, hlLayer, linkLayer, num);
     viewer.appendChild(wrap);
-    const rec = { num: n, page, vp1: { width: vp1.width, height: vp1.height }, blocks: null, wrap, canvas, textLayer, hlLayer, linkLayer, renderedScale: 0, rendering: false };
+    const rec = { num: n, page, vp1: { width: vp1.width, height: vp1.height }, blocks: null, wrap, canvas, textLayer, hlLayer, linkLayer, renderedKey: 0, rendering: false };
     state.pages.push(rec);
     sizeWrap(rec);
     observer.observe(wrap);
@@ -271,24 +271,55 @@ const observer = new IntersectionObserver(entries => {
   }
 }, { root: viewer, rootMargin: '900px' });
 
+const renderKey = () => state.scale * (window.devicePixelRatio || 1);
 async function renderPage(rec) {
-  if (rec.rendering || rec.renderedScale === state.scale) return;
+  const key = renderKey();
+  if (rec.renderedKey === key) return;
+  if (rec.rendering) {
+    // a stale render would waste the worker and delay the right one — cancel it;
+    // its finally-recheck then starts the render for the current key
+    if (rec.renderingKey !== key && rec.renderTask) rec.renderTask.cancel();
+    return;
+  }
   rec.rendering = true;
+  rec.renderingKey = key;
   try {
     const dpr = window.devicePixelRatio || 1;
     const vp = rec.page.getViewport({ scale: state.scale * dpr });
+    // render offscreen, then swap in one go — resizing the live canvas first
+    // would blank the page for the whole (async) render
+    const off = document.createElement('canvas');
+    off.width = vp.width; off.height = vp.height;
+    rec.renderTask = rec.page.render({ canvasContext: off.getContext('2d'), viewport: vp });
+    try {
+      await rec.renderTask.promise;
+    } catch (e) {
+      // real failure (not a cancel): keep the old bitmap, don't retry-loop
+      const cancelled = e && (e.name === 'RenderingCancelledException' || /cancel/i.test(String(e.message || e)));
+      if (!cancelled) rec.renderedKey = key;
+      return;
+    }
     rec.canvas.width = vp.width; rec.canvas.height = vp.height;
     rec.canvas.style.width = (vp.width / dpr) + 'px';
     rec.canvas.style.height = (vp.height / dpr) + 'px';
-    await rec.page.render({ canvasContext: rec.canvas.getContext('2d'), viewport: vp }).promise;
-    rec.renderedScale = state.scale;
+    rec.canvas.getContext('2d').drawImage(off, 0, 0);
+    rec.renderedKey = key;
     positionOverlays(rec);
     await renderSelectionLayers(rec);
   } finally {
     rec.rendering = false;
-    if (rec.renderedScale !== state.scale) renderPage(rec); // scale changed meanwhile
+    rec.renderTask = null;
+    if (rec.renderedKey !== renderKey()) renderPage(rec); // scale/zoom changed meanwhile
   }
 }
+// browser zoom changes devicePixelRatio — re-render crisp once the zoom settles
+let zoomRenderTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(zoomRenderTimer);
+  zoomRenderTimer = setTimeout(() => {
+    for (const rec of state.pages) if (isNear(rec.wrap)) renderPage(rec);
+  }, 250);
+});
 
 // selectable text + clickable links (used in mouse mode)
 async function renderSelectionLayers(rec) {
@@ -336,39 +367,31 @@ function isNear(el) {
   const r = el.getBoundingClientRect();
   return r.bottom > -900 && r.top < innerHeight + 900;
 }
-function fitWidth() {
-  if (!state.pages.length) return;
-  setScale(Math.min(1.8, Math.max(0.7, (viewer.clientWidth - 90) / state.pages[0].vp1.width)));
+/* zoom is the browser's own (Ctrl+scroll / pinch / Ctrl+±/0). Browser zoom can't
+   exempt an element, so the bars counter-scale by 1/zoom to keep their size —
+   the exact zoom factor is only exposed to extension pages; elsewhere they zoom along */
+let pageZoom = 1;
+function applyBarScale() {
+  $('topbar').style.zoom = state.uiscale / pageZoom;
+  $('statusbar').style.zoom = state.uiscale / pageZoom;
 }
-// Ctrl+scroll / trackpad pinch (which arrives as a ctrl-wheel event) zooms the PDF,
-// anchored under the cursor. Intercepted globally: the browser's own page zoom can't
-// exempt the toolbar, so it must never fire.
-window.addEventListener('wheel', e => {
-  if (!e.ctrlKey) return;
-  e.preventDefault();
-  if (!state.pages.length) return;
-  const vr = viewer.getBoundingClientRect();
-  const ax = Math.min(Math.max(e.clientX - vr.left, 0), vr.width);
-  const ay = Math.min(Math.max(e.clientY - vr.top, 0), vr.height);
-  const cx = viewer.scrollLeft + ax, cy = viewer.scrollTop + ay;
-  const old = state.scale;
-  setScale(old * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
-  const k = state.scale / old;
-  viewer.scrollLeft = cx * k - ax;
-  viewer.scrollTop = cy * k - ay;
-}, { passive: false });
-document.addEventListener('keydown', e => {
-  if (!e.ctrlKey || !state.pages.length) return;
-  if (e.key === '+' || e.key === '=') { e.preventDefault(); setScale(state.scale * 1.15); }
-  else if (e.key === '-') { e.preventDefault(); setScale(state.scale / 1.15); }
-  else if (e.key === '0') { e.preventDefault(); fitWidth(); }
-});
+if (typeof chrome !== 'undefined' && chrome.tabs && chrome.tabs.getCurrent) {
+  chrome.tabs.getCurrent(tab => {
+    if (!tab) return; // app window / popup: not a tab, no zoom API
+    chrome.tabs.getZoom(tab.id, z => { if (z) { pageZoom = z; applyBarScale(); } });
+    chrome.tabs.onZoomChange.addListener(info => {
+      if (info.tabId !== tab.id || !info.newZoomFactor) return;
+      pageZoom = info.newZoomFactor;
+      applyBarScale();
+    });
+  });
+}
 
-/* − / + resize the toolbar itself */
+/* − / + resize the bars themselves */
 function setUiScale(s) {
   state.uiscale = Math.min(2, Math.max(0.7, Math.round(s * 20) / 20));
   store.set('uiscale', state.uiscale);
-  $('topbar').style.zoom = state.uiscale;
+  applyBarScale();
 }
 $('uiPlus').onclick = () => setUiScale(state.uiscale + 0.1);
 $('uiMinus').onclick = () => setUiScale(state.uiscale - 0.1);
