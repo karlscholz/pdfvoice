@@ -467,19 +467,30 @@ async function extractBlocks(rec) {
   // paren) would otherwise raise the threshold past the column gutter and glue the
   // columns. A sizable gap across the page center is always a gutter — columns never
   // reach across it, and spanning text crosses it with ordinary word spacing.
+  // A gutter is empty, though: a narrow hole with a big operator or delimiter hanging
+  // in it (those sit on raised baselines of their own) is inline math, not a gutter.
   const cx0 = vp.width / 2;
   const lines = [];
   for (let li = 0; li < rawLines.length; li++) {
     const ln = rawLines[li];
     const seams = seamX.get(li);
     ln.runs.sort((a, b) => a.x - b.x);
+    // (a raised script fills such a hole too, but the line above could end in one
+    // right at a column gutter — so scripts never bridge across the page center)
+    const near = rawLines.slice(Math.max(0, li - 4), li + 5).filter(o => o !== ln)
+      .flatMap(o => o.runs).filter(q => q.base > ln.base - ln.h * 1.6 && q.base < ln.base + ln.h * 0.8);
+    const hung = near.filter(q => q.str.trim().length <= 3 && /[∑∏∫()\[\]{}]/.test(q.str));
+    const scripts = near.filter(q => q.h < ln.h * 0.8 && q.str.trim().length <= 6);
     let cur = null, prevEnd = -1e9, prevH = ln.h;
     for (const r of ln.runs) {
       const gap = r.x - prevEnd;
+      const inGap = q => q.x + q.w / 2 > prevEnd && q.x + q.w / 2 < r.x;
+      const bridged = cur && gap < ln.h * 3.2 &&
+        (hung.some(inGap) || (!(prevEnd < cx0 && r.x > cx0) && scripts.some(inGap)));
       const centerGutter = gap > 10 && prevEnd < cx0 && r.x > cx0;
       const seamCut = gap > 3 && seams && seams.some(sx => prevEnd < sx - 0.5 && r.x > sx + 0.5);
-      if (!cur || gap > Math.max(10, Math.min(prevH, r.h) * 1.4) || centerGutter || seamCut) {
-        cur = { base: ln.base, h: r.h, runs: [] };
+      if (!cur || ((gap > Math.max(10, Math.min(prevH, r.h) * 1.4) || centerGutter) && !bridged) || seamCut) {
+        cur = { base: ln.base, h: r.h, runs: [], li };
         lines.push(cur);
       }
       cur.runs.push(r);
@@ -497,14 +508,69 @@ async function extractBlocks(rec) {
   // vertically adjacent and shares its column (x-overlap), since segments
   // of different columns interleave in reading order of the lines array
   lines.sort((a, b) => a.base - b.base || a.x0 - b.x0);
-  const med = median(lines.map(l => l.h));
+  // the body line height, weighted by text: a figure full of tick labels and a page
+  // of formula shards must not outvote the prose
+  let med = 10;
+  {
+    const hs = lines.map(l => [l.h, l.runs.reduce((s, r) => s + r.str.length, 0)]).sort((p, q) => p[0] - q[0]);
+    const half = hs.reduce((s, it) => s + it[1], 0) / 2;
+    let acc = 0;
+    for (const [h, w] of hs) { acc += w; if (acc >= half) { med = h; break; } }
+  }
   const capRe = /^(figure|fig\.|table|algorithm|listing)\s*\d/i;
-  for (const ln of lines) ln.cap = capRe.test(ln.runs.map(r => r.str).join(' ').trim());
+  for (const ln of lines) {
+    const t = ln.runs.map(r => r.str).join(' ').trim();
+    ln.cap = capRe.test(t);
+    ln.alnum = (t.match(/[A-Za-zÀ-ÿ0-9]/g) || []).length;
+    ln.mathy = isMathy({ text: t });
+    // the baseline most of the text sits on: ln.base is the topmost one, which a
+    // footnote mark or superscript drags up
+    const byBase = ln.runs.slice().sort((p, q) => p.base - q.base);
+    const half = byBase.reduce((a, r) => a + r.str.length, 0) / 2;
+    let acc = 0;
+    ln.mb = byBase[byBase.length - 1].base;
+    for (const r of byBase) { acc += r.str.length; if (acc >= half) { ln.mb = r.base; break; } }
+  }
+  // the page's body leading: the most common baseline distance between a body-size
+  // line and the line below it
+  let lead0 = 0;
+  {
+    const votes = new Map();
+    for (let i = 0; i < lines.length; i++) {
+      const a = lines[i];
+      if (Math.abs(a.h - med) > med * 0.08) continue;
+      for (let j = i + 1; j < lines.length && j < i + 40; j++) {
+        const c = lines[j], d = c.mb - a.mb;
+        if (d > med * 2.2) break;
+        if (d < med * 0.6 || Math.abs(c.h - med) > med * 0.08) continue;
+        if (Math.min(a.x1, c.x1) - Math.max(a.x0, c.x0) < 0.5 * Math.min(a.x1 - a.x0, c.x1 - c.x0)) continue;
+        const k = Math.round(d * 2) / 2;
+        votes.set(k, (votes.get(k) || 0) + 1);
+        break;
+      }
+    }
+    let best = 0;
+    for (const [k, n] of votes) if (n > best) { best = n; lead0 = k; }
+  }
   const blocks = [];
   for (const ln of lines) {
     let home = null;
+    if (ln.cap) {
+      // "…as shown in / Figure 2. The curves…": a line that continues a full
+      // text line at the block's own leading and left edge is running text, not a
+      // caption that happens to follow it
+      const b = blocks.slice(-80).reverse().find(b => {
+        const last = b.lines[b.lines.length - 1];
+        if (b.cap || b.lines.length < 2 || Math.abs(ln.h - last.h) > 0.08 * Math.max(ln.h, last.h)) return false;
+        const ds = b.lines.slice(1).map((l, k) => l.mb - b.lines[k].mb);
+        return Math.abs(ln.mb - last.mb - (ds.length >= 3 ? median(ds) : Math.min(...ds))) < 1.5 &&
+          Math.abs(ln.x0 - last.x0) < 3 && last.x1 > b.x1 - 8 && !/[.:!?]$/.test(last.runs[last.runs.length - 1].str.trim());
+      });
+      if (b) ln.cap = false;
+    }
     if (!ln.cap) { // a caption start always opens its own block
-      for (let i = blocks.length - 1; i >= 0 && i >= blocks.length - 12; i--) {
+      // (equation shards open many small blocks, so look well back)
+      for (let i = blocks.length - 1; i >= 0 && i >= blocks.length - 80; i--) {
         const b = blocks[i];
         const last = b.lines[b.lines.length - 1];
         const gap = ln.top - (last.top + last.h);
@@ -516,7 +582,41 @@ async function extractBlocks(rec) {
         const hTol = b.cap ? 0.06 : 0.08;
         if (Math.abs(ln.h - last.h) > hTol * Math.max(ln.h, last.h)) continue;
         const overlap = Math.min(b.x1, ln.x1) - Math.max(b.x0, ln.x0);
-        if (overlap > 0.5 * Math.min(b.x1 - b.x0, ln.x1 - ln.x0)) { home = b; break; }
+        if (overlap <= 0.5 * Math.min(b.x1 - b.x0, ln.x1 - ln.x0)) continue;
+        // a block keeps its leading: a display equation, or a paragraph set off by
+        // extra space, is a block of its own however small the gap — and a line of
+        // the other kind (formula vs. text) gets even less slack
+        if (b.lines.length >= 2) {
+          // (the first gap of a block is often a heading's, so trust the smallest
+          // until there are enough to take a median)
+          const ds = b.lines.slice(1).map((l, k) => l.mb - b.lines[k].mb);
+          const dev = ln.mb - last.mb - (ds.length >= 3 ? median(ds) : Math.min(...ds));
+          if (dev > 4 || (ln.mathy !== last.mathy && Math.abs(dev) > 2.5)) continue;
+        } else if (ln.mathy !== last.mathy && gap > med * 0.45) continue;
+        // a short line continues a wide one (or the reverse) only from the same left
+        // edge — the last line of a paragraph — or centered on it, like a title.
+        // Equation shards float anywhere, often exactly one leading away
+        // (and a line of equation labels is shifted only a little, but off the
+        // page's leading as well)
+        // (a line cut in two at a wide gap — a run-in heading, then text — still
+        // starts where its first part starts, for the text line that follows it at
+        // the body leading)
+        const tol = Math.max(12, med * 2.2);
+        const body = Math.abs(ln.h - med) <= med * 0.08 && Math.abs(last.h - med) <= med * 0.08;
+        const onLead = body && lead0 && Math.abs(ln.mb - last.mb - lead0) <= 2;
+        const lastX0 = !onLead ? last.x0 : Math.min(last.x0,
+          ...lines.filter(o => o.li === last.li && o.x0 < last.x0 && o.x0 > ln.x0 - tol).map(o => o.x0));
+        const wl = ln.x1 - ln.x0, wp = last.x1 - lastX0;
+        if (Math.min(wl, wp) < 0.6 * Math.max(wl, wp)) {
+          const edge = Math.abs(ln.x0 - lastX0), cen = Math.abs((ln.x0 + ln.x1) - (lastX0 + last.x1)) / 2;
+          if (edge > tol && cen > 5) continue;
+          if (edge > 3 && cen > 3 && body && lead0 && !onLead) continue;
+        }
+        // a bare delimiter or operator and a line of text never continue each other:
+        // a big "(" hangs from a raised baseline right where the next text line
+        // would sit, a floating dot right above one
+        if ((!ln.alnum && last.alnum >= 3) || (ln.alnum >= 3 && !last.alnum)) continue;
+        home = b; break;
       }
     }
     if (home) {
@@ -547,9 +647,13 @@ async function extractBlocks(rec) {
     b.sentences = splitSentences(text);
   }
 
-  // keep symbol-only blocks when they carry math operators: a dropped "∫ ∏" or
-  // "∑ ( ≥ E [" stack would gut the formula it belongs to
-  const useful = blocks.filter(b => b.text.replace(/[^A-Za-zÀ-ÿ0-9]/g, '').length >= 3 || /[∑∏∫≥∼‖]/.test(b.text));
+  // tiny shards (stray figure glyphs, but also equation pieces: "x i", ") (4)", a
+  // lone operator limit) can't stand alone, yet dropping them here guts the formula
+  // they belong to. Keep them as junk: a math region may absorb them, whatever is
+  // left over disappears in mergeMathRegions
+  const useful = blocks;
+  for (const b of useful)
+    b.junk = b.text.replace(/[^A-Za-zÀ-ÿ0-9]/g, '').length < 3 && !/[∑∏∫≥∼‖]/.test(b.text);
 
   // reading order: bands split by spanning blocks, columns inside bands.
   // A block also "spans" when it straddles the page's horizontal center
@@ -559,7 +663,8 @@ async function extractBlocks(rec) {
   const pageW = vp.width;
   const cx = pageW / 2, cm = pageW * 0.05;
   for (const b of useful) b.span = (b.x1 - b.x0) > pageW * 0.6 || (b.x0 < cx - cm && b.x1 > cx + cm);
-  useful.sort((a, b) => a.top - b.top);
+  // (blocks starting on the same line go left to right, whatever their glyph tops)
+  useful.sort((a, b) => Math.abs(a.top - b.top) < 2 ? a.x0 - b.x0 : a.top - b.top);
   const ordered = [];
   let band = [], colSeq = 0;
   const flushBand = () => {
@@ -631,42 +736,91 @@ function isMathy(b) {
     /^[0-9.,:;()\[\]{}|=+\-−*/<>≤≥∼∏∑∫‖·×√∂∇]+$/.test(t) ||
     /^[α-ωϵ\u000f]/.test(t) || /^(ln|log|exp|KL\[?|lim|min|max|arg)$/.test(t));
   const hasOp = /[∑∏∫∼‖]|KL\[/.test(b.text);
-  if (toks.length < 3) return hasOp;
+  if (toks.length < 3) return hasOp || (mt.length === toks.length && /(^|\s)(max|min|lim|arg|E)(\s|$)/.test(b.text));
   return mt.length / toks.length > (hasOp ? 0.4 : 0.66);
 }
 function mergeMathRegions(blocks, bodyH, vp) {
-  const out = [];
+  const out = [], used = new Set();
+  const bbox = region => ({
+    x0: Math.min(...region.map(b => b.x0)), x1: Math.max(...region.map(b => b.x1)),
+    top: Math.min(...region.map(b => b.top)), bottom: Math.max(...region.map(b => b.bottom)),
+  });
   for (let i = 0; i < blocks.length; i++) {
-    if (!isMathy(blocks[i])) { out.push(blocks[i]); continue; }
+    if (used.has(blocks[i])) continue;
+    if (!isMathy(blocks[i])) { if (!blocks[i].junk) out.push(blocks[i]); continue; }
+    // grow to a fixpoint: the walk is column-major, so the piece that connects two
+    // fragments (the equation's own line, under its raised operators) may come last
     const region = [blocks[i]];
-    let j = i + 1;
-    for (; j < blocks.length; j++) {
-      const n = blocks[j];
-      // the ordering is column-major, so same column id + small vertical gap means
-      // the blocks belong to the same display; side-by-side equation fragments
-      // overlap vertically (negative gap) and must merge too
-      if (n.col !== blocks[i].col) break;
-      if (n.top - Math.max(...region.map(b => b.bottom)) > bodyH * 2.4) break;
-      const absorbable = (n.bottom - n.top) < bodyH * 2.4 && n.text.length < 45;
-      if (!isMathy(n) && !absorbable) break;
-      region.push(n);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (let j = i + 1; j < blocks.length; j++) {
+        const n = blocks[j];
+        if (used.has(n) || region.includes(n)) continue;
+        const absorbable = (n.bottom - n.top) < bodyH * 2.4 && n.text.length < 45;
+        // running text ends the display; a shard never does (it is dropped either way)
+        if (!isMathy(n) && !absorbable) { if (n.junk) continue; break; }
+        const r = bbox(region);
+        let fits;
+        if (region.some(b => b.col === n.col)) {
+          // same band column: stacked lines of one display, a small gap apart
+          fits = Math.max(n.top - r.bottom, r.top - n.bottom) <= bodyH * 2.4;
+        } else {
+          // another column of the band: big delimiters and operator limit rows open
+          // their own blocks BESIDE the equation, each becoming its own band column.
+          // Such fragments are horizontally contiguous with the region and vertically
+          // on it or right against it (a big operator's box ends where its row's box
+          // begins) — a real column gutter is a sizable gap across the page center.
+          // The equation number sits flush right, however far that is.
+          const cx = vp.width / 2;
+          const hGap = Math.max(n.x0 - r.x1, r.x0 - n.x1);
+          const acrossCenter = hGap > 10 && ((r.x1 < cx && n.x0 > cx) || (n.x1 < cx && r.x0 > cx));
+          const vGap = Math.max(n.top - r.bottom, r.top - n.bottom);
+          const eqNo = /^\(\d+[a-z]?\)$/.test(n.text) && n.x0 > r.x1;
+          fits = !acrossCenter && (hGap <= bodyH * 2.5 || eqNo) && vGap <= bodyH * 0.8;
+        }
+        if (fits) { region.push(n); grew = true; }
+      }
     }
+    // the walk is column-major, so a shard can come up before the pieces around it:
+    // whatever lies in the finished region belongs to it. Limits and denominators
+    // hang just outside its box — unless they sit inside a neighbouring block (the
+    // superscript of the text line above)
+    const r = bbox(region);
+    const inside = (n, b, m) => (n.x0 + n.x1) / 2 > b.x0 && (n.x0 + n.x1) / 2 < b.x1 &&
+      (n.top + n.bottom) / 2 > b.top - m && (n.top + n.bottom) / 2 < b.bottom + m;
+    for (const n of blocks)
+      if (n.junk && !used.has(n) && !region.includes(n) && inside(n, r, bodyH * 1.2) &&
+          !blocks.some(b => !b.junk && !region.includes(b) && inside(n, b, 0))) region.push(n);
     const mathMass = region.filter(isMathy).reduce((s, b) => s + b.text.length, 0);
-    const hasOp = region.some(b => /[∑∏∫∼‖=≥]|KL\[/.test(b.text));
-    if (!hasOp || mathMass < 20) { out.push(blocks[i]); continue; }
+    const hasOp = region.some(b => /[∑∏∫∼‖∥=≥≤≈∈|]|KL\[/.test(b.text));
+    if (!hasOp || mathMass < 12) { if (!blocks[i].junk) out.push(blocks[i]); continue; }
+    // labels set on the equation's own baselines ("Prior:   z ∼ p(z)") are
+    // part of its lines, not a paragraph before it
+    const r0 = bbox(region), lab = out[out.length - 1];
+    if (lab && !lab.math && !lab.cap && !lab.aux && lab.text.length < 160 && lab.x1 <= r0.x0 + 2 &&
+        lab.top > r0.top - 3 && lab.bottom < r0.bottom + 3 &&
+        lab.lines.every(l => region.some(b => b.lines.some(m => Math.abs(m.mb - l.mb) < 1.5)))) {
+      out.pop();
+      region.unshift(lab);
+    }
     const lines = region.flatMap(b => b.lines);
     const runs = lines.flatMap(l => l.runs);
-    const x1 = Math.max(...region.map(b => b.x1));
+    const box = bbox(region);
     let spoken = null;
-    try { spoken = speakMathRegion(runs, x1 + 4); } catch (e) {}
-    if (!spoken) { out.push(...region); i = j - 1; continue; }
+    try { spoken = speakMathRegion(runs, box.x1 + 4); } catch (e) {}
+    for (const b of region) used.add(b);
+    if (!spoken) { out.push(...region.filter(b => !b.junk)); continue; }
+    // formulas made of small print only — the node labels of a figure, footnote math —
+    // stay out of the reading flow like the small print they are (display equations
+    // run a little smaller than the prose, but not that small)
+    const hs = lines.map(l => [l.h, l.runs.reduce((s, r) => s + r.str.length, 0)]).sort((p, q) => p[0] - q[0]);
+    let acc = 0, domH = hs[hs.length - 1][0];
+    for (const [h, w] of hs) { acc += w; if (acc >= hs.reduce((s, it) => s + it[1], 0) / 2) { domH = h; break; } }
     out.push({
-      lines, x0: Math.min(...region.map(b => b.x0)), x1,
-      top: Math.min(...region.map(b => b.top)), bottom: Math.max(...region.map(b => b.bottom)),
-      cap: false, math: true, aux: false, chars: [],
+      lines, ...box, cap: false, math: true, chars: [],
+      aux: region.every(b => b.aux || b.junk) && domH < bodyH * 0.85,
       text: spoken, sentences: splitSentences(spoken),
     });
-    i = j - 1;
   }
   return out;
 }
@@ -679,8 +833,28 @@ const MS_OP = s => /^[∑∏∫]$/.test(s) || /^(E|lim|min|max|arg ?max|arg ?min
 
 function speakMathRegion(rawRuns, colX1) {
   if (!rawRuns.length) return '';
-  const runs = rawRuns.map(r => ({ str: r.str.trim(), x: r.x, w: r.w, h: r.h, base: r.base, x1: r.x + r.w }))
-    .filter(r => r.str);
+  const runs = [];
+  for (const r of rawRuns) {
+    const str = r.str.trim();
+    if (!str) continue;
+    if (str.length === 1 || !/[∑∏∫]/.test(str)) {
+      runs.push({ str, x: r.x, w: r.w, h: r.h, base: r.base, x1: r.x + r.w });
+      continue;
+    }
+    // a big operator glued to its neighbours ("( ∑") must stand alone to own its
+    // limits; place the pieces along the run, operators being about twice as wide
+    const wOf = ch => /[∑∏∫]/.test(ch) ? 2 : 1;
+    const total = [...str].reduce((s, ch) => s + wOf(ch), 0);
+    let acc = 0;
+    for (const part of str.split(/([∑∏∫])/)) {
+      const pw = [...part].reduce((s, ch) => s + wOf(ch), 0);
+      if (part.trim()) {
+        const x = r.x + r.w * acc / total, w = r.w * pw / total;
+        runs.push({ str: part.trim(), x, w, h: r.h, base: r.base, x1: x + w });
+      }
+      acc += pw;
+    }
+  }
   const wt = new Map();
   for (const r of runs) { const k = Math.round(r.h); wt.set(k, (wt.get(k) || 0) + r.str.length); }
   // prefer the LARGEST size with substantial mass: subscript-heavy crops otherwise
@@ -701,18 +875,66 @@ function speakMathRegion(rawRuns, colX1) {
     if (row && Math.abs(r.base - row.base) < mainH * 0.5) row.items.push(r);
     else rows.push({ base: r.base, items: [r] });
   }
-  // dissolve sparse rows (floating big ops, oversized delimiters, equation numbers)
-  // into the nearest populous row, preferring the one below (TeX raises op baselines);
-  // prose rows are few-but-long runs, so judge by chars too
+  // sparse rows float around the real equation lines: big operators, oversized
+  // delimiters, numerators and denominators, equation numbers. A line is populous by
+  // content — a raised stack of five tall glyphs ") ( ∥ ∥ ∑" is not one; prose rows
+  // are few-but-long runs, so judge by chars too
   const mass = r => r.items.reduce((s, t) => s + t.str.length, 0);
-  const populous = rows.filter(r => r.items.length >= 5 || mass(r) >= 12);
+  const alnum = r => r.items.reduce((s, t) => s + (t.str.match(/[A-Za-z0-9α-ωϵϕ]/g) || []).length, 0);
+  const isPop = r => mass(r) >= 12 || (r.items.length >= 5 && alnum(r) >= 3);
+
+  // stacked fractions: the bar is vector art and never extracted, but numerator and
+  // denominator straddle a line's baseline, centered on the same x, where the line
+  // itself has a free slot
+  for (const P of rows) {
+    const side = (lo, hi) => {
+      // (judged per glyph: a numerator shares its sparse row with the raised operators)
+      const its = rows.filter(r => r !== P && !isPop(r)).flatMap(r => r.items.map(t => ({ t, r })))
+        .filter(it => it.t.base - P.base > lo * mainH && it.t.base - P.base < hi * mainH &&
+          !/^[∥‖|()\[\]{}∑∏∫]+$/.test(it.t.str))
+        .sort((a, b) => a.t.x - b.t.x);
+      const groups = [];
+      for (const it of its) {
+        const g = groups[groups.length - 1];
+        if (g && it.t.x - g.x1 < mainH * 0.6) { g.items.push(it); g.x1 = Math.max(g.x1, it.t.x1); }
+        else groups.push({ items: [it], x0: it.t.x, x1: it.t.x1 });
+      }
+      return groups.filter(g => g.items.length <= 6 && g.items.some(it => /[A-Za-z0-9α-ωϵϕ]/.test(it.t.str)));
+    };
+    const nums = side(-1.1, -0.3), dens = side(0.3, 1.1);
+    for (const n of nums) {
+      const d = dens.find(d => !d.taken && Math.abs((d.x0 + d.x1) / 2 - (n.x0 + n.x1) / 2) < mainH * 0.6);
+      if (!d) continue;
+      const x0 = Math.min(n.x0, d.x0), x1 = Math.max(n.x1, d.x1);
+      if (P.items.some(t => (t.x + t.x1) / 2 > x0 && (t.x + t.x1) / 2 < x1)) continue;
+      d.taken = true;
+      const txt = g => g.items.map(it => it.t.str).join(' ');
+      for (const it of [...n.items, ...d.items]) it.r.items.splice(it.r.items.indexOf(it.t), 1);
+      const simple = n.items.length === 1 && d.items.length === 1;
+      const str = txt(n) === '1' && txt(d) === '2' ? 'one half'
+        : simple ? txt(n) + ' over ' + txt(d) : 'the fraction ' + txt(n) + ' over ' + txt(d) + ' ,';
+      P.items.push({ str, x: x0, w: x1 - x0, x1, h: mainH, base: P.base });
+    }
+  }
+  rows = rows.filter(r => r.items.length);
+
+  // dissolve the remaining sparse rows into the nearest populous row, preferring the
+  // one below (TeX raises op baselines)
+  const populous = rows.filter(isPop);
   if (populous.length) {
     for (const row of rows) {
-      if (row.items.length >= 5 || mass(row) >= 12) continue;
+      if (isPop(row)) continue;
       let tgt = populous.filter(p => p.base > row.base && p.base - row.base < mainH * 1.9)
         .sort((a, b) => a.base - b.base)[0];
       if (!tgt) tgt = populous.slice().sort((a, b) => Math.abs(a.base - row.base) - Math.abs(b.base - row.base))[0];
-      if (tgt && Math.abs(tgt.base - row.base) < mainH * 3) { tgt.items.push(...row.items); row.items = []; }
+      if (tgt && Math.abs(tgt.base - row.base) < mainH * 3) {
+        for (const it of row.items) {
+          // a dot floating over "=" is ≐ ("defined as"), not a full stop
+          const eq = it.str === '.' && tgt.items.find(t => /^=/.test(t.str) && it.x > t.x - 2 && it.x < t.x + mainH);
+          if (eq) eq.str = '≜' + eq.str.slice(1); else tgt.items.push(it);
+        }
+        row.items = [];
+      }
     }
     rows = rows.filter(r => r.items.length);
   }
@@ -735,30 +957,55 @@ function speakMathRegion(rawRuns, colX1) {
     c.text = c.items.map(t => t.str).join(' ');
   }
 
-  // dispatch clusters: inline script | operator limit | underbrace label
+  // dispatch clusters: operator limit | inline script | underbrace label
   const under = new Map(), over = new Map(), labels = [];
   const inject = [];
+  // Limits first. A limit belongs to an operator in the NEAREST row: big operators
+  // hang from a raised baseline, so in stacked equations the sum of the next line
+  // sits closer to a lower limit than its own sum does. Stacked limits are x-aligned
+  // with the operator; a script at baseline level only counts right behind it.
+  const big = t => /^[∑∏∫]$/.test(t.str);
+  const claims = new Map(), rest = [];
   for (const c of clusters) {
-    const near = rows.slice().sort((a, b) => Math.abs(a.base - c.b0) - Math.abs(b.base - c.b0))[0];
-    if (near && Math.abs(c.b0 - near.base) <= mainH * 0.45) {
-      // inline sub/superscript; an E directly left of it takes it as its measure
-      const e = near.items.find(t => /(^|[^A-Za-z])E$/.test(t.str) && Math.abs(t.x1 - c.x0) < 2.5 && !under.has(t));
-      if (e) under.set(e, c.text);
-      else inject.push({ row: near, c });
-      continue;
+    const cb = (c.b0 + c.b1) / 2, cx = (c.x0 + c.x1) / 2;
+    const cand = rows.filter(r => Math.abs(r.base - cb) < mainH * 2.9)
+      .sort((a, b) => Math.abs(a.base - cb) - Math.abs(b.base - cb));
+    const isOp = t => (MS_OP(t.str) || /(^|[^A-Za-z])E$/.test(t.str)) &&
+      !(big(t) && (claims.get(t) || []).length >= 2);
+    let op = null;
+    if (cand.length && Math.abs(cb - cand[0].base) <= mainH * 0.45) {
+      // a true sub/superscript of its own row never reaches into another row
+      op = cand[0].items.find(t => isOp(t) && Math.abs(t.x1 - c.x0) < 3);
+    } else for (const row of cand) {
+      // in a glued run like "= E" only the last glyph is the operator
+      const ox = t => MS_OP(t.str) ? t.x : Math.max(t.x, t.x1 - mainH * 0.8);
+      op = row.items.find(t => isOp(t) &&
+        ((c.x0 > ox(t) - 3 && c.x0 < t.x1 + 3) || (cx > ox(t) - 3 && cx < t.x1 + 3)));
+      if (op) break;
     }
-    const owner = (cands, map) => {
-      for (const row of cands) {
-        const op = row.items.find(t => (MS_OP(t.str) || /(^|[^A-Za-z])E$/.test(t.str)) && !map.has(t) &&
-          ((c.x0 > t.x - 3 && c.x0 < t.x1 + 3) || ((c.x0 + c.x1) / 2 > t.x - 3 && (c.x0 + c.x1) / 2 < t.x1 + 3)));
-        if (op) { map.set(op, c.text); return true; }
-      }
-      return false;
-    };
+    if (!op) { rest.push(c); continue; }
+    if (!claims.has(op)) claims.set(op, []);
+    claims.get(op).push(c);
+  }
+  for (const [op, cs] of claims) {
+    if (big(op) && cs.length > 1) {
+      cs.sort((a, b) => a.b0 - b.b0);
+      over.set(op, cs[0].text); under.set(op, cs[1].text);
+    } else if (big(op)) {
+      ((cs[0].b0 + cs[0].b1) / 2 > op.base ? under : over).set(op, cs[0].text);
+    } else under.set(op, cs.sort((a, b) => a.x0 - b.x0).map(c => c.text).join(' '));
+  }
+  for (const c of rest) {
+    const near = rows.slice().sort((a, b) => Math.abs(a.base - c.b0) - Math.abs(b.base - c.b0))[0];
+    if (near && Math.abs(c.b0 - near.base) <= mainH * 0.45) { inject.push({ row: near, c }); continue; }
+    // a note set over an equals sign qualifies it: "def" defines, "+"/"c" is equality
+    // up to a constant
+    const cx = (c.x0 + c.x1) / 2;
+    const eq = near && c.b1 < near.base && /^(def|[+c.△∆])$/i.test(c.text) &&
+      near.items.find(t => /^=/.test(t.str) && cx > t.x - 2 && cx < t.x + mainH * 0.9);
+    if (eq) { eq.str = (/^[+c]$/i.test(c.text) ? '=\u0008' : '≜') + eq.str.slice(1); continue; }
     const above = rows.filter(r => r.base < c.b0 && c.b0 - r.base < mainH * 2.9).sort((a, b) => b.base - a.base);
     const below = rows.filter(r => r.base > c.b1 && r.base - c.b1 < mainH * 2.9).sort((a, b) => a.base - b.base);
-    if (owner(above, under)) continue;   // limit below an operator in the row above
-    if (owner(below, over)) continue;    // limit above an operator in the row below
     if (/^[a-z][a-z -]{3,}$/i.test(c.text) && above.length) { labels.push({ c, row: above[0] }); continue; }
     if (above.length || below.length) inject.push({ row: above[0] || below[0], c });
   }
@@ -768,13 +1015,19 @@ function speakMathRegion(rawRuns, colX1) {
   const out = [];
   for (const row of rows) {
     const rp = [];
+    let prevTok = null;
     for (const r of row.items) {
+      // a tall bar is stacked from several pieces at the same x
+      const dup = prevTok && /^[∥‖|]$/.test(r.str) && prevTok.str === r.str && Math.abs(prevTok.x - r.x) < 1.5;
+      prevTok = r;
+      if (dup) continue;
       let txt;
       if (/^[∑∏∫]$/.test(r.str)) {
         const u = under.get(r), o = over.get(r);
         const name = r.str === '∑' ? 'the sum' : r.str === '∏' ? 'the product' : '\u0001';
         txt = name + (u ? ' over ' + u : '') + (o ? ' up to ' + o : '') + ' of';
-      } else if (/(^|[^A-Za-z])E$/.test(r.str) && (under.has(r) || r.str === 'E')) {
+      } else if (/(^|[^A-Za-z])E$/.test(r.str) && (under.has(r) || r.str === 'E' ||
+                 /^[(\[]/.test((row.items[row.items.indexOf(r) + 1] || {}).str || ''))) {
         txt = r.str.slice(0, -1) + ' the expectation' + (under.get(r) ? ' under ' + under.get(r) : '') + ' of';
       } else if (/^(lim|min|max|arg ?max|arg ?min)$/.test(r.str)) {
         txt = r.str + (under.get(r) ? ' over ' + under.get(r) : '') + ' of';
@@ -808,29 +1061,36 @@ function speakMathRegion(rawRuns, colX1) {
     const prev = res.replace(/\s+$/, '');
     if (ch === '(' || ch === '[') {
       const isKL = /KL$/.test(prev);
-      const fn = /[A-Za-z]$/.test(prev) && !/\b(term|equation|of|given)$/.test(prev);
+      const fn = /[A-Za-zα-ωϵϕ]$/.test(prev) && !/\b(term|equation|of|given)$/.test(prev);
       stack.push(isKL ? 'kl' : fn ? 'of' : 'plain');
       if (isKL) res = res.replace(/KL\s*$/, 'the KL divergence between ');
       else res += fn ? ' of ' : ' , ';
     } else if (ch === ')' || ch === ']') { stack.pop(); res += ', '; }
-    else if (ch === '‖') res += stack[stack.length - 1] === 'kl' ? ' and ' : ' parallel to ';
+    else if (ch === '‖' || ch === '∥') res += stack[stack.length - 1] === 'kl' ? ' and ' : '\u0007';
     else res += ch;
   }
+  // double bars come in pairs around a norm; a lone one separates two things
+  if ((res.match(/\u0007/g) || []).length % 2 === 0) {
+    let open = false;
+    res = res.replace(/\u0007/g, () => (open = !open) ? ' the norm of ' : '\u0003');
+    res = res.replace(/\u0003\s*2(?![\d.])/g, ' , squared ').replace(/\u0003/g, ' , ');
+  } else res = res.replace(/\u0007/g, ' parallel to ');
   s = res;
   s = s.replace(/(\d) ?: ?/g, '$1 to ')
     .replace(/\bln\b/g, 'log')
     .replace(/∼/g, ' is sampled from ')
     .replace(/≥/g, ' is at least ').replace(/≜|:=/g, ' is defined as ')
+    .replace(/≈/g, ' is approximately ').replace(/≠/g, ' is not equal to ').replace(/∝/g, ' is proportional to ')
     .replace(/=/g, ' equals ')
     .replace(/−/g, ' minus ').replace(/\+/g, ' plus ')
     .replace(/\|/g, ' given ')
     .replace(/≤\s*/g, 'up to ').replace(/</g, ' before ')
     .replace(/×/g, ' times ').replace(/·/g, ' dot ')
-    .replace(/∇/g, ' the gradient of ').replace(/∈/g, ' in ').replace(/∥/g, ' parallel to ');
+    .replace(/∇/g, ' the gradient of ').replace(/∈/g, ' in ').replace(/\u0008/g, ', up to a constant, ');
   s = s.replace(/[αβγδεϵζηθικλμνξπρστυφϕχψωΔΘΩ\u000f]/g, m => ' ' + (MS_GREEK[m] || m) + ' ');
   s = s.replace(/\u0002/g, '—');
-  s = s.replace(/\s+/g, ' ').replace(/\s+([,.])/g, '$1').replace(/,\s*([,.])/g, '$1')
-    .replace(/(, )+/g, ', ').replace(/^[,.\s]+/, '').trim();
+  s = s.replace(/\s+/g, ' ').replace(/\s+([,.])/g, '$1').replace(/,(\s*,)+/g, ',').replace(/,\s*\./g, '.')
+    .replace(/,(?=[^\s\d])/g, ', ').replace(/^[,.\s]+/, '').trim();
   return s;
 }
 

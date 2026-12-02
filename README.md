@@ -38,9 +38,11 @@ cp pdfvoice.desktop ~/.local/share/applications/
 - `Space` pause/resume · `←`/`→` sentence · `↑`/`↓` paragraph (handy to skip figure captions)
 - The **page box** in the top bar tracks where you are; type a number and `Enter` to jump
 - **Formulas are spoken, not spelled**: display equations are rebuilt from the glyph
-  geometry and read outside-in — "the sum over t of the expectation under q of…",
-  with operator limits, underbrace labels and equation numbers in the right places —
-  instead of character soup. Fractions are the known gap (the bar is vector art, not text)
+  geometry and read outside-in — "the sum over t equals 1 up to T of the
+  expectation under q of one half the norm of…", with operator limits,
+  stacked fractions, norms, underbrace labels and equation numbers in the right places —
+  instead of character soup. A label set beside an equation ("Prior: …") is read
+  with its line. Inline fractions like ½ are the known gap (the bar is vector art, not text)
 - **Voice box**: type to search (e.g. "english", "sonia"); ✦ marks natural online voices
 - **Follow** keeps the spoken sentence on screen: the view stays put while the highlight is visible and only scrolls (centering it) when it would leave the screen — so you can glance at a figure and get pulled back when the text moves on. Turn Follow off to scroll freely; **⤓ Current** centers the spoken sentence anytime
 - **💬** (top right) shows the bottom bar with the sentence being read — hidden by default since the yellow highlight already marks it; status messages flash it briefly either way
@@ -77,6 +79,6 @@ reads the page right where it is — no reader view, nothing re-rendered:
 
 ## Notes
 - pdf.js pinned at 3.11.174, vendored (`pdf.min.js`, `pdf.worker.min.js`) — no build step, no CDN, works offline
-- Text extraction: lines split at column gutters, paragraph blocks grown per column, bands around full-width blocks for reading order; rotated text (margin stamps, axis labels) is skipped. Side figures and margin captions leave only a small gap, so column seams are also detected by alignment: a gap at the same x across many consecutive lines
+- Text extraction: lines split at column gutters, paragraph blocks grown per column, bands around full-width blocks for reading order; rotated text (margin stamps, axis labels) is skipped. Side figures and margin captions leave only a small gap, so column seams are also detected by alignment: a gap at the same x across many consecutive lines. A block keeps its leading, so a display equation — or a paragraph set off by extra space — is a block of its own even when the gap is small; the scattered pieces of an equation (raised operators, limits, numerators, the equation number) are then gathered back into one formula region
 - The speech engine polls `speechSynthesis.speaking` instead of trusting `onend`/`onerror` — Edge's online voices fire bogus `synthesis-failed` events while audio still plays, and sometimes drop `onend`
 - Scanned PDFs have no text layer — OCR them first (e.g. `ocrmypdf`)
