@@ -43,6 +43,12 @@ cp pdfvoice.desktop ~/.local/share/applications/
   stacked fractions, norms, underbrace labels and equation numbers in the right places —
   instead of character soup. A label set beside an equation ("Prior: …") is read
   with its line. Inline fractions like ½ are the known gap (the bar is vector art, not text)
+- **Names**: formulas also say what their symbols are — "the position at time t, x t",
+  "the KL divergence between the encoder, q of…, and the prior, p of…" — with names
+  learned from the PDF's own text: the words in front of a symbol, "… is the …"
+  sentences, the labels of equation rows. Hover the **Names** button to see what was
+  learned for the open PDF; click it to hear the bare symbols instead. Longer, but you
+  no longer have to remember what s or q was
 - **Voice box**: type to search (e.g. "english", "sonia"); ✦ marks natural online voices
 - **Follow** keeps the spoken sentence on screen: the view stays put while the highlight is visible and only scrolls (centering it) when it would leave the screen — so you can glance at a figure and get pulled back when the text moves on. Turn Follow off to scroll freely; **⤓ Current** centers the spoken sentence anytime
 - **💬** (top right) shows the bottom bar with the sentence being read — hidden by default since the yellow highlight already marks it; status messages flash it briefly either way

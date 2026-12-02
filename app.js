@@ -222,6 +222,7 @@ async function loadPdfData(data, name, key) {
   const vp1f = first.getViewport({ scale: 1 });
   state.scale = Math.min(1.8, Math.max(0.7, (viewer.clientWidth - 90) / vp1f.width));
 
+  const jobs = [];
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const vp1 = page.getViewport({ scale: 1 });
@@ -243,8 +244,9 @@ async function loadPdfData(data, name, key) {
     state.pages.push(rec);
     sizeWrap(rec);
     observer.observe(wrap);
-    extractBlocks(rec); // async, fire & forget; builds click overlays when done
+    jobs.push(extractBlocks(rec)); // async, not awaited; builds click overlays when done
   }
+  Promise.all(jobs).then(() => { if (state.pdf === pdf) nmBuild(pdf); }).catch(() => {});
   $('pageTotal').textContent = '/ ' + pdf.numPages;
   $('pageNo').disabled = false;
   syncPageNo();
@@ -402,7 +404,7 @@ async function extractBlocks(rec) {
     // skip non-horizontal text (rotated margin stamps, watermarks, figure axis labels)
     if (Math.abs(tx[1]) > 0.25 * Math.abs(tx[0])) continue;
     const fh = Math.hypot(tx[2], tx[3]) || Math.abs(tx[3]) || 10;
-    runs.push({ str, x: tx[4], top: tx[5] - fh * 0.85, w: it.width, h: fh, base: tx[5] });
+    runs.push({ str, x: tx[4], top: tx[5] - fh * 0.85, w: it.width, h: fh, base: tx[5], f: it.fontName });
   }
   if (!runs.length) { rec.blocks = []; return; }
 
@@ -807,7 +809,7 @@ function mergeMathRegions(blocks, bodyH, vp) {
     const runs = lines.flatMap(l => l.runs);
     const box = bbox(region);
     let spoken = null;
-    try { spoken = speakMathRegion(runs, box.x1 + 4); } catch (e) {}
+    try { spoken = speakMathRegion(runs, box.x1 + 4, names.on ? names.use : null); } catch (e) {}
     for (const b of region) used.add(b);
     if (!spoken) { out.push(...region.filter(b => !b.junk)); continue; }
     // formulas made of small print only — the node labels of a figure, footnote math —
@@ -817,7 +819,7 @@ function mergeMathRegions(blocks, bodyH, vp) {
     let acc = 0, domH = hs[hs.length - 1][0];
     for (const [h, w] of hs) { acc += w; if (acc >= hs.reduce((s, it) => s + it[1], 0) / 2) { domH = h; break; } }
     out.push({
-      lines, ...box, cap: false, math: true, chars: [],
+      lines, ...box, cap: false, math: true, chars: [], mathRuns: runs,
       aux: region.every(b => b.aux || b.junk) && domH < bodyH * 0.85,
       text: spoken, sentences: splitSentences(spoken),
     });
@@ -831,14 +833,14 @@ const MS_GREEK = { 'α':'alpha','β':'beta','γ':'gamma','δ':'delta','ε':'epsi
   'Δ':'capital delta','Θ':'capital theta','Ω':'capital omega' };
 const MS_OP = s => /^[∑∏∫]$/.test(s) || /^(E|lim|min|max|arg ?max|arg ?min)$/.test(s);
 
-function speakMathRegion(rawRuns, colX1) {
+function speakMathRegion(rawRuns, colX1, nm) {
   if (!rawRuns.length) return '';
   const runs = [];
   for (const r of rawRuns) {
     const str = r.str.trim();
     if (!str) continue;
     if (str.length === 1 || !/[∑∏∫]/.test(str)) {
-      runs.push({ str, x: r.x, w: r.w, h: r.h, base: r.base, x1: r.x + r.w });
+      runs.push({ str, x: r.x, w: r.w, h: r.h, base: r.base, x1: r.x + r.w, f: r.f });
       continue;
     }
     // a big operator glued to its neighbours ("( ∑") must stand alone to own its
@@ -850,7 +852,7 @@ function speakMathRegion(rawRuns, colX1) {
       const pw = [...part].reduce((s, ch) => s + wOf(ch), 0);
       if (part.trim()) {
         const x = r.x + r.w * acc / total, w = r.w * pw / total;
-        runs.push({ str: part.trim(), x, w, h: r.h, base: r.base, x1: x + w });
+        runs.push({ str: part.trim(), x, w, h: r.h, base: r.base, x1: x + w, f: r.f });
       }
       acc += pw;
     }
@@ -1015,6 +1017,7 @@ function speakMathRegion(rawRuns, colX1) {
   const out = [];
   for (const row of rows) {
     const rp = [];
+    const pre = nm ? nmPrefixes(row.items, mainH, nm) : null;
     let prevTok = null;
     for (const r of row.items) {
       // a tall bar is stacked from several pieces at the same x
@@ -1034,6 +1037,11 @@ function speakMathRegion(rawRuns, colX1) {
       } else if (colX1 && r.x > colX1 - 32 && /^\(\d+\)$/.test(r.str)) {
         txt = '\u0002 equation ' + r.str.slice(1, -1) + '.';
       } else txt = r.str;
+      // names go right in front of their symbol, also inside a glued run (", o")
+      for (const p of (pre && txt === r.str && pre.get(r)) || []) {
+        const parts = txt.match(NM_TOKEN) || [txt];
+        txt = [...parts.slice(0, p.at), p.text, ...parts.slice(p.at)].join(' ');
+      }
       rp.push({ x1: r.x1, txt, main: r.h >= mainH * 0.8 });
     }
     // integral: the trailing d-term names the integration variable
@@ -1092,6 +1100,369 @@ function speakMathRegion(rawRuns, colX1) {
   s = s.replace(/\s+/g, ' ').replace(/\s+([,.])/g, '$1').replace(/,(\s*,)+/g, ',').replace(/,\s*\./g, '.')
     .replace(/,(?=[^\s\d])/g, ', ').replace(/^[,.\s]+/, '').trim();
   return s;
+}
+
+/* ---------------- named symbols ----------------
+   "x t" says little at reading speed; "the position at time t, x t" does. The names
+   come from the paper itself: the noun phrase in front of an inline formula ("the
+   velocity v_t"), a coordination ("positions and momenta x_t, p_t"), a sentence
+   ("with k as the wave number") or the label of an equation row ("Prior: p(z)").
+   The fonts tell a symbol from a word — the article "a" from the variable a. */
+const names = { on: store.get('names', true), kind: new Map(), use: null, list: [] };
+
+const NM_GREEK = 'αβγδεζηθικλμνξπρστυφχψωϵϕΓΔΘΛΞΠΣΦΨΩ';
+const nmSet = str => new Set(str.split(/\s+/).filter(Boolean));
+const NM_STOP = nmSet(`the a an of for with from to in on at by as is are be been was were and or that which we our use uses
+  used using denote denotes denoted this these those it its their each all any both some such only also then than when where
+  while if can may will would should has have had not no into onto over under between through during via per so thus hence see
+  given let assume assumes define defines defined called named respectively either predict predicts compute computes computed
+  estimate maximize maximizes minimize minimizes follow follows sample samples sampled drawn draw draws obtain obtains obtained
+  yields yield returns return gets get takes take start starts until beyond along initialize update imagine add train collect
+  run choose set apply repeat evaluate infer fit observe execute`);
+const NM_ADJ = nmSet(`continuous discrete vector-valued high-dimensional low-dimensional scalar finite infinite true compact
+  imagined learned unknown different current previous next initial final new old real simple single multiple many several
+  various certain corresponding following above below respective fixed random stochastic deterministic expected average total
+  optimal approximate exact observed predicted actual entire whole full same other own general specific exponentially-weighted
+  markovian gaussian diagonal dense combined joint overall resulting`);
+const NM_GENERIC = nmSet(`model function parameter step factor rate size length index vector estimate term value number set
+  network distribution variable constant coefficient weight matrix`);
+const NM_FUNCY = nmSet(`model distribution policy function network prior posterior encoder decoder density likelihood kernel
+  objective loss estimator critic actor bound`);
+const NM_JUNK = nmSet(`every after before top best particular case upon following above other one two three first second last
+  way kind type form use end part`);
+
+const NM_TOKEN = /[^\s,;()\[\]{}|]+|[,;()\[\]{}|]/g;
+const nmLetter = t => t.length === 1 && (/[A-Za-z]/.test(t) || NM_GREEK.includes(t));
+const nmWord = w => /^[A-Za-z][A-Za-z-]*$/.test(w);
+const nmIndex = c => /[a-z]/.test(c) || c === 'τ';     // a running index; capitals and other Greek label a symbol
+function nmLemma(w) {
+  w = w.toLowerCase();
+  if (/ies$/.test(w) && w.length > 4) return w.slice(0, -3) + 'y';
+  if (/(ch|sh|x|ss|z)es$/.test(w)) return w.slice(0, -2);
+  if (/s$/.test(w) && !/ss$/.test(w) && w.length > 3) return w.slice(0, -1);
+  return w;
+}
+
+// which fonts carry running text, which variables (math italic), which operators (math roman)
+async function nmClassifyFonts(pages) {
+  const stat = new Map();
+  for (const rec of pages) for (const it of (rec.textContent || { items: [] }).items) {
+    const str = (it.str || '').trim();
+    if (!str) continue;
+    const st = stat.get(it.fontName) || { chars: 0, runs: 0, letters: 0 };
+    st.chars += str.length; st.runs++; st.letters += (str.match(/[A-Za-zα-ωϵϕ]/g) || []).length;
+    stat.set(it.fontName, st);
+  }
+  // real font names need a page's operator list — only for pages that bring a new font
+  const real = new Map();
+  for (const rec of pages) {
+    const ids = new Set((rec.textContent || { items: [] }).items.filter(it => (it.str || '').trim()).map(it => it.fontName));
+    if ([...ids].every(id => real.has(id))) continue;
+    try { await rec.page.getOperatorList(); } catch (e) {}
+    for (const id of ids) {
+      if (real.has(id)) continue;
+      let name = '';
+      try { if (rec.page.commonObjs.has(id)) name = rec.page.commonObjs.get(id).name || ''; } catch (e) {}
+      real.set(id, name.replace(/^[A-Z]{6}\+/, ''));
+    }
+  }
+  const fam = n => n.replace(/\d+$/, '').replace(/[-_ ,].*$/, '');
+  let body = null, top = 0;
+  for (const [id, st] of stat) if (st.chars > top) { top = st.chars; body = id; }
+  const bodyFam = fam(real.get(body) || '');
+  const kind = new Map();
+  for (const [id, st] of stat) {
+    const name = real.get(id) || '', avg = st.chars / st.runs, lettery = st.letters / st.chars >= 0.7;
+    if (id === body || (bodyFam && fam(name) === bodyFam) || avg > 4) kind.set(id, 'text');
+    else if (/MI\d*$|Ital|Oblique|-It$|Math-?It/i.test(name) || (avg <= 2 && lettery)) kind.set(id, 'var');
+    else kind.set(id, 'op');
+  }
+  return kind;
+}
+
+// a block's glyph runs as word tokens: text | math, full size | script
+function nmTokens(lines, kindOf, dom) {
+  if (!dom) {
+    const wt = new Map();
+    for (const l of lines) for (const r of l.runs) wt.set(r.h, (wt.get(r.h) || 0) + r.str.length);
+    const top = Math.max(0, ...wt.values());
+    dom = Math.max(0, ...[...wt].filter(e => e[1] >= top * 0.5).map(e => e[0])) || 10;
+  }
+  const T = [];
+  for (const l of lines) for (const r of l.runs) {
+    const kind = kindOf(r.f);
+    let at = -1;
+    for (const w of r.str.match(NM_TOKEN) || []) {
+      at++;
+      const parts = w.length > 1 && /[.:]$/.test(w) && !/\d[.:]$/.test(w) ? [w.slice(0, -1), w.slice(-1)] : [w];
+      for (const t of parts) {
+        const last = T[T.length - 1];
+        // a word hyphenated across the line break
+        if (last && kind === 'text' && !last.math && last.t.length > 2 && /-$/.test(last.t) && /^[a-z]/.test(t) && last.r !== r) last.t = last.t.slice(0, -1) + t;
+        else T.push({ t, math: kind !== 'text', v: kind === 'var', script: r.h < dom * 0.82, x: r.x, base: r.base, r, at });
+      }
+    }
+  }
+  return T;
+}
+
+// symbols in a token run: variables (x_t → "x", V_λ → "V_λ") and applications (p_θ(x_t|z_t) → "p_θ(x|z)")
+function nmEntities(T) {
+  const base = k => !k.script && k.v && nmLetter(k.t) && k.t !== 'E';
+  // some papers set their distributions upright: a roman letter is a symbol when it is applied, "p("
+  const head = (k, i) => base(k) || (k.math && !k.script && nmLetter(k.t) && k.t !== 'E' &&
+    T.slice(i + 1).find(q => !q.script) === T.slice(i + 1).find(q => q.t === '(' && !q.script) && T.slice(i + 1).some(q => q.t === '('));
+  const ents = [];
+  for (let i = 0; i < T.length;) {
+    const k = T[i];
+    if (!head(k, i)) { i++; continue; }
+    let j = i + 1;
+    const subs = [];
+    while (j < T.length && T[j].script) { if (T[j].base > k.base - 0.5) subs.push(T[j]); j++; }
+    const letters = [...subs.map(q => q.t).join('')].filter(c => /[A-Za-z]/.test(c) || NM_GREEK.includes(c));
+    const label = letters.filter(c => !nmIndex(c)).join('');
+    const e = { key: k.t + (label ? '_' + label : ''), sym: k.t, label, index: letters.filter(nmIndex), subs, i, j };
+    if (j < T.length && T[j].t === '(' && !T[j].script) {
+      let depth = 0, m = j;
+      const args = [];
+      for (; m < T.length; m++) {
+        const a = T[m];
+        if (a.script) continue;
+        if (a.t === '(') depth++;
+        else if (a.t === ')') { if (--depth <= 0) { m++; break; } }
+        else if (a.t === '|') args.push('|');
+        else if (base(a)) args.push(a.t);
+      }
+      const sig = args.join(',').replace(/,?\|,?/g, '|');
+      ents.push({ ...e, fn: true, key: e.key + '(' + sig + ')', loose: k.t + '(' + sig + ')', j: m });
+      i = j + 1;       // its arguments are symbols too
+      continue;
+    }
+    ents.push(e);
+    i = j;
+  }
+  return ents;
+}
+
+// noun phrase ending right before token i: modifiers + singular head, or null
+function nmLeftNP(T, i) {
+  const words = [];
+  for (let k = i - 1; k >= 0 && words.length < 4; k--) {
+    if (T[k].math || !nmWord(T[k].t) || NM_STOP.has(T[k].t.toLowerCase())) break;
+    words.unshift(T[k].t.toLowerCase());
+  }
+  while (words.length && (NM_ADJ.has(words[0]) || /ly$/.test(words[0]))) words.shift();
+  if (!words.length) return null;
+  const head = words[words.length - 1];
+  if (head.length < 3 || /ing$|ed$/.test(head) || NM_ADJ.has(head)) return null;
+  return [...words.slice(0, -1), nmLemma(head)];
+}
+
+function nmMine(pages, kindOf) {
+  const ev = new Map(), nouns = new Map(), asBase = new Map(), asIndex = new Map();
+  const add = (e, np, src) => { if (!ev.has(e.key)) ev.set(e.key, []); ev.get(e.key).push({ np, src }); };
+  const bump = (m, k) => m.set(k, (m.get(k) || 0) + 1);
+  const DET = nmSet('the a an each this these those every our its their some any no');
+  for (const rec of pages) for (const b of rec.blocks || []) {
+    if (b.math) {
+      // labelled rows of a display: "Prior:   p(z_t | z_{t-1})"
+      const T = nmTokens(b.lines, kindOf);
+      for (const e of nmEntities(T)) { bump(asBase, e.sym); for (const c of e.index) bump(asIndex, c); }
+      const rows = [];
+      for (const t of T.filter(t => !t.script).sort((p, q) => p.base - q.base)) {
+        const row = rows[rows.length - 1];
+        if (row && Math.abs(t.base - row[0].base) < 4) row.push(t); else rows.push([t]);
+      }
+      for (const row of rows) {
+        row.sort((p, q) => p.x - q.x);
+        let n = 0;
+        while (n < row.length && (!row[n].math || row[n].t === ':')) n++;
+        const colon = row.slice(0, n).findIndex(t => t.t === ':');
+        if (colon < 1 || colon > 4 || n >= row.length) continue;
+        const words = row.slice(0, colon).map(t => t.t);
+        if (!words.every(nmWord)) continue;
+        const span = T.filter(t => t.math && Math.abs(t.base - row[0].base) < 6 && t.x >= row[n].x - 1).sort((p, q) => p.x - q.x);
+        const ents = nmEntities(span);
+        const target = ents.find(e => e.fn) || ents[0];
+        if (target) add(target, [...words.slice(0, -1).map(w => w.toLowerCase()), nmLemma(words[words.length - 1])], 'L');
+      }
+      continue;
+    }
+    if (b.aux || b.cap) continue;
+    const T = nmTokens(b.lines, kindOf);
+    for (let i = 0; i < T.length; i++) {
+      if (DET.has(T[i].t.toLowerCase()))
+        for (let k = i + 1; k < Math.min(i + 5, T.length) && !T[k].math && nmWord(T[k].t); k++) bump(nouns, nmLemma(T[k].t));
+    }
+    for (let i = 0; i < T.length;) {
+      if (!T[i].math) { i++; continue; }
+      let j = i;
+      while (j < T.length && T[j].math) j++;
+      const span = T.slice(i, j), ents = nmEntities(span);
+      for (const e of ents) { bump(asBase, e.sym); for (const c of e.index) bump(asIndex, c); }
+      const first = ents[0];
+      if (first && first.i === 0) {
+        // the symbols leading the formula, comma-separated: "x_t , p_t ∼ …"
+        const lead = [first];
+        for (let pos = first.j; pos < span.length && span[pos].t === ',';) {
+          const nxt = ents.find(e => e.i === pos + 1);
+          if (!nxt) break;
+          lead.push(nxt); pos = nxt.j;
+        }
+        const fn = ents.find(e => e.fn);
+        let nps = null;
+        if (lead.length > 1) {
+          // "N1, N2 and Nk" in front of k symbols
+          nps = [];
+          for (let k = i, n = 0; n < lead.length; n++) {
+            const np = nmLeftNP(T, k);
+            if (!np) { nps = null; break; }
+            nps.unshift(np);
+            k -= np.length;
+            while (k > 0 && !T[k - 1].math && NM_ADJ.has(T[k - 1].t.toLowerCase())) k--;
+            if (n < lead.length - 1) { if (k > 0 && /^(and|,|&)$/i.test(T[k - 1].t)) k--; else { nps = null; break; } }
+          }
+        }
+        if (nps) lead.forEach((e, n) => add(e, nps[n], 'C'));
+        else {
+          const np = nmLeftNP(T, i);
+          const head = np && np[np.length - 1];
+          // "the prior z ∼ p(z)" names the distribution, "samples x ∼ p(x)" the variable
+          const target = np && (fn && NM_FUNCY.has(head) ? fn : first);
+          if (target && !(NM_FUNCY.has(head) && !target.fn && ents.length > 1)) {
+            add(target, np, 'A');
+            for (const e of lead.slice(1)) add(e, np, 'C');                      // "weights u, v, w"
+            if (ents.length === 1 && j + 1 < T.length && /^and$/i.test(T[j].t) && T[j + 1].math) {
+              let m = j + 1;
+              while (m < T.length && T[m].math) m++;
+              const e2 = nmEntities(T.slice(j + 1, m));
+              if (e2.length === 1) add(e2[0], np, 'A');                           // "weights u and v"
+            }
+          }
+        }
+        // "[k] as the wave number", "[β] is the scale" — not inside "X and Y are the N and M"
+        const alone = ents.length === 1 && first.j === span.length && !(i > 0 && /^(and|,)$/i.test(T[i - 1].t));
+        if (alone && j < T.length && /^(as|is|are|denotes|denote|represents|be)$/i.test(T[j].t)) {
+          let k = j + 1;
+          if (k < T.length && /^(the|a|an|our)$/i.test(T[k].t)) k++;
+          let m = k;
+          while (m < T.length && m - k < 4 && !T[m].math && nmWord(T[m].t) && !NM_STOP.has(T[m].t.toLowerCase())) m++;
+          const np = m > k ? nmLeftNP(T, m) : null;
+          if (np) add(first, np, 'S');
+        }
+        // "the depth is [D = 15]", "a batch size of [B = 32]"
+        if (i >= 2 && /^(is|of)$/i.test(T[i - 1].t) && span.slice(0, 3).some(t => /^=/.test(t.t))) {
+          const np = nmLeftNP(T, i - 1);
+          if (np) add(first, np, 'S');
+        }
+      }
+      i = j;
+    }
+  }
+  // a short name per symbol. Sure: a label, a sentence, a coordination, or two mentions that
+  // agree. A single bare mention only counts when the name starts with the symbol's letter
+  // (mass m, depth D) — symbols are usually initials
+  const gloss = new Map();
+  for (const [key, all] of ev) {
+    let cands = all.filter(c => !NM_JUNK.has(c.np[c.np.length - 1]));
+    if (!cands.length) continue;
+    // "temperature parameter" and "temperature" are one name, the short one
+    const heads = new Set(cands.map(c => c.np[c.np.length - 1]));
+    cands = cands.map(c => c.np.length > 1 && c.src !== 'L' && NM_GENERIC.has(c.np[c.np.length - 1]) && heads.has(c.np[c.np.length - 2])
+      ? { ...c, np: c.np.slice(0, -1) } : c);
+    const count = new Map();
+    for (const c of cands) bump(count, c.np[c.np.length - 1]);
+    const ranked = [...count].sort((p, q) => q[1] - p[1]);
+    const [head, n] = ranked[0];
+    const mine = cands.filter(c => c.np[c.np.length - 1] === head);
+    const label = mine.find(c => c.src === 'L');
+    if (ranked[1] && ranked[1][1] === n && !label) continue;    // two names tie: say neither
+    let name = head;
+    if (label) name = label.np.join(' ');                       // an author's label is the name, whole
+    else {
+      const mods = new Map();
+      for (const c of mine) if (c.np.length > 1) bump(mods, c.np[c.np.length - 2]);
+      const best = [...mods].sort((p, q) => q[1] - p[1])[0];
+        // "model" says nothing without its modifier; "state" needs none unless it always has it
+      if (best && !NM_ADJ.has(best[0]) && (NM_GENERIC.has(head) || best[1] === mine.length)) name = best[0] + ' ' + head;
+    }
+    if (NM_GENERIC.has(name)) continue;
+    // (two mentions among many that say something else are no agreement)
+    const sure = (n >= 2 && n * 5 >= cands.length * 2) || mine.some(c => 'LSC'.includes(c.src));
+    if (n * 2 < cands.length && !sure) continue;
+    // a single bare mention must at least be a word the paper itself uses as a noun ("the … depth")
+    if (!sure && !(nouns.get(head) >= 1)) continue;
+    const initial = name.split(' ').some(w => w[0] === key[0].toLowerCase());
+    if (sure || initial) gloss.set(key, name);
+  }
+  // an application named without its label also names the labelled one: p(x|z) ↔ p_θ(x|z)
+  const loose = new Map();
+  for (const [key, name] of gloss) {
+    const m = key.match(/^(.)_[^()]+(\(.*\))$/);
+    if (m && !gloss.has(m[1] + m[2]) && !loose.has(m[1] + m[2])) loose.set(m[1] + m[2], name);
+  }
+  // symbols used mostly as an index (t, τ, n) are named through what they index, never alone
+  const indexSyms = new Set([...asIndex].filter(([c, n]) => n >= (asBase.get(c) || 0)).map(e => e[0]));
+  const timey = new Set([...gloss].filter(([k, name]) => k.length === 1 && /\btime\b/.test(name)).map(e => e[0]));
+  return { gloss, loose, indexSyms, timey, kindOf, ev };
+}
+
+// what to say in front of which glyph of an equation row
+function nmPrefixes(items, mainH, nm) {
+  const T = nmTokens([{ runs: items }], nm.kindOf, mainH / 0.82 * 0.8);
+  const pre = new Map();
+  const put = (tok, text) => { if (!pre.has(tok.r)) pre.set(tok.r, []); pre.get(tok.r).unshift({ at: tok.at, text }); };
+  let label = '', n = 0;
+  while (n < T.length && !T[n].math && T[n].t !== ':') n++;
+  if (n && n < T.length && T[n].t === ':') label = T.slice(0, n).map(t => t.t.toLowerCase()).join(' ');
+  const integral = items.some(it => it.str.includes('∫'));
+  let coveredTo = -1;
+  for (const e of nmEntities(T)) {
+    if (e.i < coveredTo) continue;                 // inside an application that already has its name
+    const name = e.fn ? nm.gloss.get(e.key) || nm.gloss.get(e.loose) || nm.loose.get(e.loose) : nm.gloss.get(e.key);
+    if (!name) continue;
+    if (e.fn) {
+      coveredTo = e.j;
+      if (label && nmLemma(label.split(' ').pop()) === name.split(' ').pop() && label.split(' ').slice(0, -1).join(' ') === name.split(' ').slice(0, -1).join(' ')) continue;
+      put(T[e.i], 'the ' + name + ' ,');
+    } else {
+      if (nm.indexSyms.has(e.sym) && !e.label) continue;
+      // the d of an integral's "d s" is no distance
+      if (e.sym === 'd' && !e.subs.length && integral && T[e.j] && T[e.j].v) continue;
+      const time = !e.label && e.index.length && nm.timey.has(e.index[0]);
+      put(T[e.i], 'the ' + name + (time ? ' at time ' + e.subs.map(q => q.t).join(' ') + ' ,' : ''));
+    }
+  }
+  return pre;
+}
+
+// once every page is read: learn the names, then speak the formulas again with them
+async function nmBuild(pdf) {
+  names.use = null; names.list = []; names.ready = false;
+  try {
+    const kind = await nmClassifyFonts(state.pages);
+    if (state.pdf !== pdf) return;
+    names.kind = kind;
+    const nm = nmMine(state.pages, f => kind.get(f) || 'text');
+    names.use = nm.gloss.size ? nm : null;
+    names.list = [...nm.gloss].map(([k, name]) => k + ' = ' + name);
+    nmRespeak();
+  } catch (e) { console.warn('names:', e); }
+  names.ready = true;
+}
+function nmRespeak() {
+  for (const rec of state.pages) for (const b of rec.blocks || []) {
+    if (!b.math || !b.mathRuns) continue;
+    let spoken = null;
+    try { spoken = speakMathRegion(b.mathRuns, b.x1 + 4, names.on ? names.use : null); } catch (e) {}
+    if (spoken) { b.text = spoken; b.sentences = splitSentences(spoken); }
+  }
+  const r = state.reading;
+  if (r) {
+    const b = state.pages[r.page] && state.pages[r.page].blocks[r.block];
+    if (b && r.sentence >= b.sentences.length) r.sentence = b.sentences.length - 1;
+  }
+  updateButtons();
 }
 
 function median(a) { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] || 10; }
@@ -1373,6 +1744,9 @@ function updateButtons() {
   $('stopBtn').disabled = !state.reading;
   $('jumpBtn').disabled = !state.reading;
   $('followBtn').classList.toggle('active', state.follow);
+  $('namesBtn').classList.toggle('active', names.on);
+  $('namesBtn').title = 'Name the symbols in formulas: “the position at time t, x t”' +
+    (names.list.length ? ' — learned from this PDF: ' + names.list.join(', ') : state.pdf ? ' — no definitions found in this PDF' : '');
 }
 let statusFlashTimer = null;
 function setStatus(msg) {
@@ -1412,6 +1786,11 @@ $('followBtn').onclick = () => {
   refreshHighlight();
 };
 $('jumpBtn').onclick = () => scrollToCurrent(true);
+$('namesBtn').onclick = () => {
+  names.on = !names.on;
+  store.set('names', names.on);
+  nmRespeak();
+};
 $('statusBtn').onclick = () => {
   state.statusbar = !state.statusbar;
   store.set('statusbar', state.statusbar);
