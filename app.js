@@ -418,6 +418,49 @@ async function extractBlocks(rec) {
       rawLines.push({ base: r.base, h: r.h, runs: [r] });
     }
   }
+  // a figure or caption set beside the text column leaves only a SMALL gap, but at
+  // the same x in many consecutive lines — word gaps never align like that. Find
+  // such vertical seams first and split at them too.
+  const seamX = new Map(); // raw-line index -> [seam x…]
+  {
+    const lineGaps = rawLines.map(ln => {
+      ln.runs.sort((a, b) => a.x - b.x);
+      const gaps = []; let pe = -1e9;
+      for (const r of ln.runs) {
+        if (pe > -1e8 && r.x - pe >= 3.5) gaps.push({ a: pe, b: r.x });
+        pe = Math.max(pe, r.x + r.w);
+      }
+      return gaps;
+    });
+    for (let i = 0; i < rawLines.length; i++) {
+      for (const g of lineGaps[i]) {
+        if (g.used) continue;
+        let lo = g.a, hi = g.b, lastBase = rawLines[i].base;
+        const members = [[i, g]];
+        for (let j = i + 1; j < rawLines.length; j++) {
+          if (rawLines[j].base - lastBase > 30) break;
+          const m = lineGaps[j].find(x => !x.used && Math.min(hi, x.b) - Math.max(lo, x.a) > 2);
+          if (!m) continue;
+          lo = Math.max(lo, m.a); hi = Math.min(hi, m.b);
+          members.push([j, m]);
+          lastBase = rawLines[j].base;
+        }
+        const span = members[members.length - 1][0] - i + 1;
+        // a real side column has an aligned LEFT edge: the gap ends must line up.
+        // Stacked math operators also align small gaps, but raggedly.
+        const ends = members.map(m => m[1].b);
+        const ragged = Math.max(...ends) - Math.min(...ends) > 3;
+        if (!ragged && members.length >= 4 && hi - lo >= 3 && members.length >= span * 0.7) {
+          for (const [li, mg] of members) {
+            mg.used = true;
+            if (!seamX.has(li)) seamX.set(li, []);
+            seamX.get(li).push((lo + hi) / 2);
+          }
+        }
+      }
+    }
+  }
+
   // split each raw line at large horizontal gaps (column gutters, side-by-side cells);
   // a gap wider than ~1.4em is never normal word spacing. The em is judged from the
   // two runs beside the gap, not the whole line: one tall math glyph (integral, big
@@ -426,13 +469,16 @@ async function extractBlocks(rec) {
   // reach across it, and spanning text crosses it with ordinary word spacing.
   const cx0 = vp.width / 2;
   const lines = [];
-  for (const ln of rawLines) {
+  for (let li = 0; li < rawLines.length; li++) {
+    const ln = rawLines[li];
+    const seams = seamX.get(li);
     ln.runs.sort((a, b) => a.x - b.x);
     let cur = null, prevEnd = -1e9, prevH = ln.h;
     for (const r of ln.runs) {
       const gap = r.x - prevEnd;
       const centerGutter = gap > 10 && prevEnd < cx0 && r.x > cx0;
-      if (!cur || gap > Math.max(10, Math.min(prevH, r.h) * 1.4) || centerGutter) {
+      const seamCut = gap > 3 && seams && seams.some(sx => prevEnd < sx - 0.5 && r.x > sx + 0.5);
+      if (!cur || gap > Math.max(10, Math.min(prevH, r.h) * 1.4) || centerGutter || seamCut) {
         cur = { base: ln.base, h: r.h, runs: [] };
         lines.push(cur);
       }
@@ -501,7 +547,9 @@ async function extractBlocks(rec) {
     b.sentences = splitSentences(text);
   }
 
-  const useful = blocks.filter(b => b.text.replace(/[^A-Za-zÀ-ÿ0-9]/g, '').length >= 3);
+  // keep symbol-only blocks when they carry math operators: a dropped "∫ ∏" or
+  // "∑ ( ≥ E [" stack would gut the formula it belongs to
+  const useful = blocks.filter(b => b.text.replace(/[^A-Za-zÀ-ÿ0-9]/g, '').length >= 3 || /[∑∏∫≥∼‖]/.test(b.text));
 
   // reading order: bands split by spanning blocks, columns inside bands.
   // A block also "spans" when it straddles the page's horizontal center
@@ -513,7 +561,7 @@ async function extractBlocks(rec) {
   for (const b of useful) b.span = (b.x1 - b.x0) > pageW * 0.6 || (b.x0 < cx - cm && b.x1 > cx + cm);
   useful.sort((a, b) => a.top - b.top);
   const ordered = [];
-  let band = [];
+  let band = [], colSeq = 0;
   const flushBand = () => {
     if (!band.length) return;
     band.sort((a, b) => a.x0 - b.x0);
@@ -524,11 +572,16 @@ async function extractBlocks(rec) {
       else cols.push({ x0: b.x0, x1: b.x1, items: [b] });
     }
     cols.sort((a, b) => a.x0 - b.x0);
-    for (const c of cols) { c.items.sort((a, b) => a.top - b.top); ordered.push(...c.items); }
+    for (const c of cols) {
+      c.items.sort((a, b) => a.top - b.top);
+      const id = ++colSeq;
+      for (const b of c.items) b.col = id;
+      ordered.push(...c.items);
+    }
     band = [];
   };
   for (const b of useful) {
-    if (b.span) { flushBand(); ordered.push(b); }
+    if (b.span) { flushBand(); b.col = ++colSeq; ordered.push(b); }
     else band.push(b);
   }
   flushBand();
@@ -560,8 +613,225 @@ async function extractBlocks(rec) {
         bh <= bodyH * 1.05 && (b.x1 - b.x0) < vp.width * 0.7);
   }
 
-  rec.blocks = ordered;
+  rec.blocks = mergeMathRegions(ordered, bodyH, vp);
   buildOverlays(rec);
+}
+
+/* ---------------- spoken math ----------------
+   Display equations extract as glyph soup. Detect formula regions, rebuild their
+   2D structure from glyph geometry and speak them outside-in ("the sum over t of…"). */
+function isMathy(b) {
+  if (b.cap) return false;
+  const toks = b.text.split(/\s+/).filter(Boolean);
+  if (!toks.length) return false;
+  // real sentences in the block mean prose with inline math — never rewrite those
+  const longWords = toks.filter(t => /^[A-Za-z]{4,}[.,;:]?$/.test(t));
+  if (toks.length >= 3 && longWords.length / toks.length > 0.28) return false;
+  const mt = toks.filter(t => t.length <= 2 ||
+    /^[0-9.,:;()\[\]{}|=+\-−*/<>≤≥∼∏∑∫‖·×√∂∇]+$/.test(t) ||
+    /^[α-ωϵ\u000f]/.test(t) || /^(ln|log|exp|KL\[?|lim|min|max|arg)$/.test(t));
+  const hasOp = /[∑∏∫∼‖]|KL\[/.test(b.text);
+  if (toks.length < 3) return hasOp;
+  return mt.length / toks.length > (hasOp ? 0.4 : 0.66);
+}
+function mergeMathRegions(blocks, bodyH, vp) {
+  const out = [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (!isMathy(blocks[i])) { out.push(blocks[i]); continue; }
+    const region = [blocks[i]];
+    let j = i + 1;
+    for (; j < blocks.length; j++) {
+      const n = blocks[j];
+      // the ordering is column-major, so same column id + small vertical gap means
+      // the blocks belong to the same display; side-by-side equation fragments
+      // overlap vertically (negative gap) and must merge too
+      if (n.col !== blocks[i].col) break;
+      if (n.top - Math.max(...region.map(b => b.bottom)) > bodyH * 2.4) break;
+      const absorbable = (n.bottom - n.top) < bodyH * 2.4 && n.text.length < 45;
+      if (!isMathy(n) && !absorbable) break;
+      region.push(n);
+    }
+    const mathMass = region.filter(isMathy).reduce((s, b) => s + b.text.length, 0);
+    const hasOp = region.some(b => /[∑∏∫∼‖=≥]|KL\[/.test(b.text));
+    if (!hasOp || mathMass < 20) { out.push(blocks[i]); continue; }
+    const lines = region.flatMap(b => b.lines);
+    const runs = lines.flatMap(l => l.runs);
+    const x1 = Math.max(...region.map(b => b.x1));
+    let spoken = null;
+    try { spoken = speakMathRegion(runs, x1 + 4); } catch (e) {}
+    if (!spoken) { out.push(...region); i = j - 1; continue; }
+    out.push({
+      lines, x0: Math.min(...region.map(b => b.x0)), x1,
+      top: Math.min(...region.map(b => b.top)), bottom: Math.max(...region.map(b => b.bottom)),
+      cap: false, math: true, aux: false, chars: [],
+      text: spoken, sentences: splitSentences(spoken),
+    });
+    i = j - 1;
+  }
+  return out;
+}
+
+const MS_GREEK = { 'α':'alpha','β':'beta','γ':'gamma','δ':'delta','ε':'epsilon','\u000f':'epsilon','ϵ':'epsilon',
+  'ζ':'zeta','η':'eta','θ':'theta','ι':'iota','κ':'kappa','λ':'lambda','μ':'mu','ν':'nu','ξ':'xi',
+  'π':'pi','ρ':'rho','σ':'sigma','τ':'tau','υ':'upsilon','φ':'phi','ϕ':'phi','χ':'chi','ψ':'psi','ω':'omega',
+  'Δ':'capital delta','Θ':'capital theta','Ω':'capital omega' };
+const MS_OP = s => /^[∑∏∫]$/.test(s) || /^(E|lim|min|max|arg ?max|arg ?min)$/.test(s);
+
+function speakMathRegion(rawRuns, colX1) {
+  if (!rawRuns.length) return '';
+  const runs = rawRuns.map(r => ({ str: r.str.trim(), x: r.x, w: r.w, h: r.h, base: r.base, x1: r.x + r.w }))
+    .filter(r => r.str);
+  const wt = new Map();
+  for (const r of runs) { const k = Math.round(r.h); wt.set(k, (wt.get(k) || 0) + r.str.length); }
+  // prefer the LARGEST size with substantial mass: subscript-heavy crops otherwise
+  // elect the script size as "main"
+  const maxWt = Math.max(...wt.values());
+  let mainH = 10;
+  for (const [h, w] of [...wt.entries()].sort((a, b) => b[0] - a[0]))
+    if (w >= maxWt * 0.5) { mainH = h; break; }
+
+  const main = runs.filter(r => r.h >= mainH * 0.8);
+  const script = runs.filter(r => r.h < mainH * 0.8);
+
+  // rows from main tokens
+  main.sort((p, q) => p.base - q.base || p.x - q.x);
+  let rows = [];
+  for (const r of main) {
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(r.base - row.base) < mainH * 0.5) row.items.push(r);
+    else rows.push({ base: r.base, items: [r] });
+  }
+  // dissolve sparse rows (floating big ops, oversized delimiters, equation numbers)
+  // into the nearest populous row, preferring the one below (TeX raises op baselines);
+  // prose rows are few-but-long runs, so judge by chars too
+  const mass = r => r.items.reduce((s, t) => s + t.str.length, 0);
+  const populous = rows.filter(r => r.items.length >= 5 || mass(r) >= 12);
+  if (populous.length) {
+    for (const row of rows) {
+      if (row.items.length >= 5 || mass(row) >= 12) continue;
+      let tgt = populous.filter(p => p.base > row.base && p.base - row.base < mainH * 1.9)
+        .sort((a, b) => a.base - b.base)[0];
+      if (!tgt) tgt = populous.slice().sort((a, b) => Math.abs(a.base - row.base) - Math.abs(b.base - row.base))[0];
+      if (tgt && Math.abs(tgt.base - row.base) < mainH * 3) { tgt.items.push(...row.items); row.items = []; }
+    }
+    rows = rows.filter(r => r.items.length);
+  }
+  for (const row of rows) row.items.sort((p, q) => p.x - q.x);
+
+  // script clusters (nested scripts sit within ~2.8pt of each other)
+  script.sort((p, q) => p.x - q.x);
+  const clusters = [];
+  for (const r of script) {
+    let home = null;
+    for (const c of clusters)
+      if (r.x - c.x1 < 5 && r.base > c.b0 - 2.8 && r.base < c.b1 + 2.8) { home = c; break; }
+    if (home) {
+      home.items.push(r); home.x1 = Math.max(home.x1, r.x1);
+      home.b0 = Math.min(home.b0, r.base); home.b1 = Math.max(home.b1, r.base);
+    } else clusters.push({ items: [r], x0: r.x, x1: r.x1, b0: r.base, b1: r.base });
+  }
+  for (const c of clusters) {
+    c.items.sort((p, q) => p.x - q.x);
+    c.text = c.items.map(t => t.str).join(' ');
+  }
+
+  // dispatch clusters: inline script | operator limit | underbrace label
+  const under = new Map(), over = new Map(), labels = [];
+  const inject = [];
+  for (const c of clusters) {
+    const near = rows.slice().sort((a, b) => Math.abs(a.base - c.b0) - Math.abs(b.base - c.b0))[0];
+    if (near && Math.abs(c.b0 - near.base) <= mainH * 0.45) {
+      // inline sub/superscript; an E directly left of it takes it as its measure
+      const e = near.items.find(t => /(^|[^A-Za-z])E$/.test(t.str) && Math.abs(t.x1 - c.x0) < 2.5 && !under.has(t));
+      if (e) under.set(e, c.text);
+      else inject.push({ row: near, c });
+      continue;
+    }
+    const owner = (cands, map) => {
+      for (const row of cands) {
+        const op = row.items.find(t => (MS_OP(t.str) || /(^|[^A-Za-z])E$/.test(t.str)) && !map.has(t) &&
+          ((c.x0 > t.x - 3 && c.x0 < t.x1 + 3) || ((c.x0 + c.x1) / 2 > t.x - 3 && (c.x0 + c.x1) / 2 < t.x1 + 3)));
+        if (op) { map.set(op, c.text); return true; }
+      }
+      return false;
+    };
+    const above = rows.filter(r => r.base < c.b0 && c.b0 - r.base < mainH * 2.9).sort((a, b) => b.base - a.base);
+    const below = rows.filter(r => r.base > c.b1 && r.base - c.b1 < mainH * 2.9).sort((a, b) => a.base - b.base);
+    if (owner(above, under)) continue;   // limit below an operator in the row above
+    if (owner(below, over)) continue;    // limit above an operator in the row below
+    if (/^[a-z][a-z -]{3,}$/i.test(c.text) && above.length) { labels.push({ c, row: above[0] }); continue; }
+    if (above.length || below.length) inject.push({ row: above[0] || below[0], c });
+  }
+  for (const { row, c } of inject) { row.items.push(...c.items); row.items.sort((p, q) => p.x - q.x); }
+
+  // linearize rows
+  const out = [];
+  for (const row of rows) {
+    const rp = [];
+    for (const r of row.items) {
+      let txt;
+      if (/^[∑∏∫]$/.test(r.str)) {
+        const u = under.get(r), o = over.get(r);
+        const name = r.str === '∑' ? 'the sum' : r.str === '∏' ? 'the product' : '\u0001';
+        txt = name + (u ? ' over ' + u : '') + (o ? ' up to ' + o : '') + ' of';
+      } else if (/(^|[^A-Za-z])E$/.test(r.str) && (under.has(r) || r.str === 'E')) {
+        txt = r.str.slice(0, -1) + ' the expectation' + (under.get(r) ? ' under ' + under.get(r) : '') + ' of';
+      } else if (/^(lim|min|max|arg ?max|arg ?min)$/.test(r.str)) {
+        txt = r.str + (under.get(r) ? ' over ' + under.get(r) : '') + ' of';
+      } else if (colX1 && r.x > colX1 - 32 && /^\(\d+\)$/.test(r.str)) {
+        txt = '\u0002 equation ' + r.str.slice(1, -1) + '.';
+      } else txt = r.str;
+      rp.push({ x1: r.x1, txt, main: r.h >= mainH * 0.8 });
+    }
+    // integral: the trailing d-term names the integration variable
+    for (let i = 0; i < rp.length; i++) {
+      if (!rp[i].txt.startsWith('\u0001')) continue;
+      let di = -1;
+      for (let j = rp.length - 1; j > i; j--) if (rp[j].main && /^d($|\s)/.test(rp[j].txt)) { di = j; break; }
+      if (di > 0) {
+        const v = rp.slice(di).filter(p => !p.txt.startsWith('\u0002')).map(p => p.txt).join(' ').replace(/^d\s*/, '').trim();
+        rp[i].txt = rp[i].txt.replace('\u0001', 'the integral over ' + v + ' of').replace(' of of', ' of');
+        for (let j = di; j < rp.length; j++) if (!rp[j].txt.startsWith('\u0002')) rp[j].txt = '';
+      } else rp[i].txt = rp[i].txt.replace('\u0001', 'the integral of');
+    }
+    let rowTxt = rp.map(p => p.txt).filter(Boolean).join(' ');
+    for (const lb of labels) if (lb.row === row) rowTxt += ' (the ' + lb.c.text + ' term)';
+    out.push(rowTxt);
+  }
+  let s = out.join(' ');
+
+  // string mapping
+  s = s.replace(/←\s*↩?/g, ' ').replace(/↩/g, ' ');
+  let res = '', stack = [];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const prev = res.replace(/\s+$/, '');
+    if (ch === '(' || ch === '[') {
+      const isKL = /KL$/.test(prev);
+      const fn = /[A-Za-z]$/.test(prev) && !/\b(term|equation|of|given)$/.test(prev);
+      stack.push(isKL ? 'kl' : fn ? 'of' : 'plain');
+      if (isKL) res = res.replace(/KL\s*$/, 'the KL divergence between ');
+      else res += fn ? ' of ' : ' , ';
+    } else if (ch === ')' || ch === ']') { stack.pop(); res += ', '; }
+    else if (ch === '‖') res += stack[stack.length - 1] === 'kl' ? ' and ' : ' parallel to ';
+    else res += ch;
+  }
+  s = res;
+  s = s.replace(/(\d) ?: ?/g, '$1 to ')
+    .replace(/\bln\b/g, 'log')
+    .replace(/∼/g, ' is sampled from ')
+    .replace(/≥/g, ' is at least ').replace(/≜|:=/g, ' is defined as ')
+    .replace(/=/g, ' equals ')
+    .replace(/−/g, ' minus ').replace(/\+/g, ' plus ')
+    .replace(/\|/g, ' given ')
+    .replace(/≤\s*/g, 'up to ').replace(/</g, ' before ')
+    .replace(/×/g, ' times ').replace(/·/g, ' dot ')
+    .replace(/∇/g, ' the gradient of ').replace(/∈/g, ' in ').replace(/∥/g, ' parallel to ');
+  s = s.replace(/[αβγδεϵζηθικλμνξπρστυφϕχψωΔΘΩ\u000f]/g, m => ' ' + (MS_GREEK[m] || m) + ' ');
+  s = s.replace(/\u0002/g, '—');
+  s = s.replace(/\s+/g, ' ').replace(/\s+([,.])/g, '$1').replace(/,\s*([,.])/g, '$1')
+    .replace(/(, )+/g, ', ').replace(/^[,.\s]+/, '').trim();
+  return s;
 }
 
 function median(a) { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] || 10; }
@@ -650,6 +920,8 @@ function refreshHighlight() {
     row.h = Math.max(row.h, c.h);
     rows.set(key, row);
   }
+  // math blocks speak synthesized text with no char map — highlight the whole formula
+  if (!rows.size && b.math) rows.set(0, { x0: b.x0, x1: b.x1, top: b.top, h: b.bottom - b.top });
   for (const row of rows.values()) {
     const d = document.createElement('div');
     d.className = 'hlrect';
