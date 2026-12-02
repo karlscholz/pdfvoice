@@ -419,20 +419,26 @@ async function extractBlocks(rec) {
     }
   }
   // split each raw line at large horizontal gaps (column gutters, side-by-side cells);
-  // a gap wider than ~1.4em is never normal word spacing
+  // a gap wider than ~1.4em is never normal word spacing. The em is judged from the
+  // two runs beside the gap, not the whole line: one tall math glyph (integral, big
+  // paren) would otherwise raise the threshold past the column gutter and glue the
+  // columns. A sizable gap across the page center is always a gutter — columns never
+  // reach across it, and spanning text crosses it with ordinary word spacing.
+  const cx0 = vp.width / 2;
   const lines = [];
   for (const ln of rawLines) {
     ln.runs.sort((a, b) => a.x - b.x);
-    const gapThr = Math.max(10, ln.h * 1.4);
-    let cur = null, prevEnd = -1e9;
+    let cur = null, prevEnd = -1e9, prevH = ln.h;
     for (const r of ln.runs) {
-      if (!cur || r.x - prevEnd > gapThr) {
+      const gap = r.x - prevEnd;
+      const centerGutter = gap > 10 && prevEnd < cx0 && r.x > cx0;
+      if (!cur || gap > Math.max(10, Math.min(prevH, r.h) * 1.4) || centerGutter) {
         cur = { base: ln.base, h: r.h, runs: [] };
         lines.push(cur);
       }
       cur.runs.push(r);
       cur.h = Math.max(cur.h, r.h);
-      prevEnd = Math.max(prevEnd, r.x + r.w);
+      if (r.x + r.w > prevEnd) { prevEnd = r.x + r.w; prevH = r.h; }
     }
   }
   for (const ln of lines) {
@@ -458,8 +464,10 @@ async function extractBlocks(rec) {
         const gap = ln.top - (last.top + last.h);
         if (gap > med * 0.9 || gap < -med * 0.6) continue;
         // caption blocks only keep lines of their own font size (captions run
-        // ~10% smaller than body, which the general tolerance would merge)
-        const hTol = b.cap ? 0.06 : 0.12;
+        // ~10% smaller than body, which a loose tolerance would merge) — and
+        // equation rows run ~10% smaller than the prose around them, so the
+        // general tolerance must stay below that too (prose itself is constant)
+        const hTol = b.cap ? 0.06 : 0.08;
         if (Math.abs(ln.h - last.h) > hTol * Math.max(ln.h, last.h)) continue;
         const overlap = Math.min(b.x1, ln.x1) - Math.max(b.x0, ln.x0);
         if (overlap > 0.5 * Math.min(b.x1 - b.x0, ln.x1 - ln.x0)) { home = b; break; }
@@ -536,7 +544,12 @@ async function extractBlocks(rec) {
   let bodyH = 0, bw = -1;
   for (const [h, w] of weight) if (w > bw) { bw = w; bodyH = h; }
   for (const b of ordered) {
-    const bh = median(b.lines.map(l => l.h));
+    // median line height weighted by text length: a few stray short lines
+    // (equation fragments, symbols) must not outvote the block's prose
+    const items = b.lines.map(l => [l.h, l.runs.reduce((s, r) => s + r.str.length, 0)]).sort((p, q) => p[0] - q[0]);
+    const half = items.reduce((s, it) => s + it[1], 0) / 2;
+    let acc = 0, bh = items[items.length - 1][0];
+    for (const [h, w] of items) { acc += w; if (acc >= half) { bh = h; break; } }
     const strip = b.text.replace(/[^A-Za-z0-9]/g, '');
     b.aux =
       b.cap ||                                                             // caption blocks
